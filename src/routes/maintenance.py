@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from src.competitions import require_competition
 from src.services import espn_data
+from src.services.epl_measured_xg import refresh_epl_measured_xg
 from src.services.auth import require_cron_secret
 from src.services.maintenance import run_tracked_maintenance as run_maintenance
 from src.services.ucl_providers import ingest_clubelo
@@ -37,6 +38,7 @@ def init_router(cache_collections, odds_provider, *, archive_collections=None, m
             team_form_service=(team_form_service.get(comp.id) if isinstance(team_form_service, dict) else team_form_service),
             standings_fetcher=(espn_data.get_standings_groups if comp.id == "epl2026" else None),
             match_intelligence_refresher=match_intelligence_refresher,
+            measured_xg_refresher=refresh_epl_measured_xg if comp.id == "epl2026" else None,
         )
 
     @router.post("/manual-refresh")
@@ -60,6 +62,7 @@ def init_router(cache_collections, odds_provider, *, archive_collections=None, m
                 team_form_service=team_form_service.get(comp.id) if isinstance(team_form_service, dict) else team_form_service,
                 standings_fetcher=espn_data.get_standings_groups if comp.id == "epl2026" else None,
                 match_intelligence_refresher=match_intelligence_refresher,
+                measured_xg_refresher=refresh_epl_measured_xg if comp.id == "epl2026" else None,
             )
         except Exception:
             # Provider exception strings can contain URLs with API credentials.
@@ -83,6 +86,7 @@ def init_router(cache_collections, odds_provider, *, archive_collections=None, m
             source("team_form", "Teamform", result.get("team_form_status"))
         if comp.id == "epl2026":
             source("standings", "Tabelle", result.get("standings_status"))
+            source("measured_xg", "Gemessene Chancen (xG)", result.get("measured_xg_status"))
         odds = result.get("odds_status") or {"status": "failed" if result.get("source") == "odds_api" else "unavailable"}
         source("odds", "Buchmacherquoten", odds)
         if result.get("reason") == "provider_budget_blocked":

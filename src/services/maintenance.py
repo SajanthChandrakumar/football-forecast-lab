@@ -13,6 +13,7 @@ from threading import Event, Thread
 from src.competitions import collection_for, competition_document_id, find_competition_document, get_competition
 from src.constants import DISPLAY_MAPPING, TEAM_MAPPING, _is_ko_round
 from src.math_engine import MathEngine
+from src.odds_engine import OddsProviderTemporaryError
 from src.services.archive import (
     _canon_team,
     build_archive_id_index,
@@ -21,13 +22,15 @@ from src.services.archive import (
     upsert_archive_entry,
 )
 from src.services.club_views import club_view_input_write
+from src.services.club_forecast_candidate import UCL_GOALS_MODEL_VERSION
 from src.services.elo_sync import _reconstruct_completed_entries
 from src.services.odds_helpers import extract_odds
-from src.services.prediction import PredictionService
+from src.services.prediction import CLUB_GOALS_NATIVE_VERSION, PredictionService
 from src.services.user_tips import _archive_insert_fields, archive_cached_model_tips
 from src.services.model_evaluation import freeze_due_comparisons
 from src.services.forecast_evaluation import capture_archive_forecasts
 from src.services.input_validation import bounded_score
+from src.services.source_freshness import source_status
 from src.quota_store import ProviderBudgetExceeded
 from src.services.snapshots import append_odds_snapshot, due_buckets, mark_bucket, parse_time
 
@@ -35,6 +38,8 @@ from src.services.snapshots import append_odds_snapshot, due_buckets, mark_bucke
 LEASE_SECONDS = 300
 DISCOVERY_INTERVAL = timedelta(days=1)
 FIXTURE_LIVE_INTERVAL = timedelta(minutes=15)
+CLOSE_QUOTE_LEAD_MINUTES = 5
+CLOSE_QUOTE_RETRY_DELAY = timedelta(minutes=1)
 MANUAL_REFRESH_COOLDOWN = 60
 _CLUB_ARCHIVE_PREDICTION_FIELDS = (
     "model_tip", "top_tip", "pool_tip", "pool_status", "status", "source_status",
@@ -49,6 +54,8 @@ _PRE_MATCH_ARCHIVE_PROJECTION = {
     "prediction.frozen_at": 1, "prediction.evaluation_forecast": 1,
     "post_match_result.status": 1, "post_match_result.actual_score": 1,
 }
+_PROVIDER_TIP_MODES = {"odds+elo", "elo-only", "odds-only"}
+_GOAL_TIP_VERSIONS = {"epl2026": CLUB_GOALS_NATIVE_VERSION, "ucl2026": UCL_GOALS_MODEL_VERSION}
 
 
 def _club_view_write(cache_collection, competition):
@@ -109,6 +116,7 @@ def run_maintenance(
     allow_force_capture: bool = False,
     manual: bool = False,
     results_only: bool = False,
+    capture_espn_quotes: bool = False,
     lease_seconds: int = LEASE_SECONDS,
     fixture_fetcher=None,
     clubelo_ingestor=None,
@@ -116,6 +124,7 @@ def run_maintenance(
     team_form_service=None,
     match_intelligence_refresher=None,
     standings_fetcher=None,
+    measured_xg_refresher=None,
 ) -> dict:
     """Capture due odds buckets with at most one bulk provider call.
 
@@ -183,6 +192,7 @@ def run_maintenance(
     clubelo_status = None
     team_form_status = None
     match_intelligence_status = None
+    measured_xg_status = None
     stop_heartbeat = Event()
     heartbeat = None
     if now is None and comp.is_club_competition:
@@ -216,18 +226,29 @@ def run_maintenance(
             if archive_collections is None or math_engine is None:
                 return 0
             return capture_archive_forecasts(cache_collection, collection_for(archive_collections, comp),
-                PredictionService(math_engine), competition=comp, now=observation_time())
+                PredictionService.for_competition(math_engine, comp, cache_collection=cache_collection), competition=comp, now=observation_time())
         if force:
             captured = capture_evaluation()
             return {"status": "noop", "reason": "force_disabled", "provider_calls": 0,
                     "mutated": bool(captured), "evaluation_captured": captured}
         if results_only:
-            fixture_status = _recent_club_fixtures(cache_collection, comp, current)
+            fixture_status = _recent_club_fixtures(
+                cache_collection, comp, current, close_quote_refresh=capture_espn_quotes,
+            )
             if fixture_status is None:
                 fixture_status = _refresh_fixtures(
                     cache_collection, comp, fixture_fetcher, current,
                     manual=True, observed_at_fn=observation_time,
+                    store_espn_odds=capture_espn_quotes and comp.is_club_competition,
+                    espn_before_cutoff=True,
                 )
+            new_quotes = fixture_status.get("espn_quote_ids")
+            if new_quotes:
+                predictions_updated = _persist_club_predictions(
+                    cache_collection, comp, math_engine, None, match_ids=set(new_quotes),
+                )
+            else:
+                predictions_updated = 0
             fixtures = _fixtures(cache_collection, comp)
             archived_results = _sync_completed_results(
                 collection_for(archive_collections, comp), fixtures, comp,
@@ -243,8 +264,9 @@ def run_maintenance(
             )
             return {"status": fixture_status["status"], "fixture_status": fixture_status,
                     "provider_calls": 0, "archived_results": archived_results,
-                    "pre_match_archived": pre_match_archived,
-                    "mutated": bool(archived_results or pre_match_archived or fixture_status.get("changed"))}
+                    "pre_match_archived": pre_match_archived, "predictions_updated": predictions_updated,
+                    "mutated": bool(archived_results or pre_match_archived or predictions_updated
+                                    or fixture_status.get("changed"))}
         if comp.is_club_competition:
             team_form_status = {"status": "unavailable", "source": "api_football", "error": "team form service unavailable"}
             if team_form_service is not None:
@@ -262,7 +284,10 @@ def run_maintenance(
             standings_status = _refresh_standings(cache_collection, comp, standings_fetcher, current, manual=manual, observed_at_fn=observation_time if now is None else None)
         if fixture_fetcher is not None:
             cached_fixture_status = None if manual else _recent_club_fixtures(cache_collection, comp, current)
-            fixture_status = cached_fixture_status or _refresh_fixtures(cache_collection, comp, fixture_fetcher, current, manual=manual, observed_at_fn=observation_time if now is None else None)
+            fixture_status = cached_fixture_status or _refresh_fixtures(
+                cache_collection, comp, fixture_fetcher, current, manual=manual,
+                observed_at_fn=observation_time if now is None else None, store_espn_odds=comp.is_club_competition,
+            )
         if comp.is_club_competition and clubelo_ingestor is not None:
             cached_ratings = None if manual else _recent_club_ratings(cache_collection, comp, current)
             if comp.id == "ucl2026" and fixture_status.get("changed"):
@@ -309,6 +334,11 @@ def run_maintenance(
                     "status": "failed", "source": "espn", "espn_calls": 0,
                     "api_football_calls": 0, "error": str(exc),
                 }
+        if comp.id == "epl2026" and measured_xg_refresher is not None:
+            try:
+                measured_xg_status = measured_xg_refresher(cache_collection, fixtures, now=now)
+            except Exception as exc:
+                measured_xg_status = {"status": "failed", "source": "fpl", "error": type(exc).__name__}
         archived_results = 0
         reconstructed_results = 0
         snapshot_predictions = 0
@@ -321,6 +351,7 @@ def run_maintenance(
                                                        cache_collection=cache_collection)
         due_by_event = {}
         all_due = []
+        current = observation_time()
         bucket_document = find_competition_document(cache_collection, comp, "odds_bucket_state") or {}
         event_states = bucket_document.get("events") or {}
         for fixture in fixtures:
@@ -329,7 +360,15 @@ def run_maintenance(
             if not event_id or not kickoff:
                 continue
             claimed = event_states.get(event_id) or {}
-            due = due_buckets(kickoff, current, claimed.keys() if isinstance(claimed, dict) else claimed)
+            claimed_buckets = set(claimed)
+            if comp.is_club_competition and _close_quote_retry_due(claimed, kickoff, current):
+                claimed_buckets.discard("t15m")
+            # A timed-out or late reply must still have its real observation time.
+            # Start the club request early enough to observe it before T-15.
+            due = due_buckets(
+                kickoff, current, claimed_buckets,
+                t15_lead_minutes=CLOSE_QUOTE_LEAD_MINUTES if comp.is_club_competition else 0,
+            )
             if comp.id == "epl2026":
                 due = [bucket for bucket in due if bucket in {"t75m", "t15m"}]
             if due:
@@ -361,6 +400,7 @@ def run_maintenance(
                 "fixture_status": fixture_status,
                 "clubelo_status": clubelo_status,
                 **({"match_intelligence_status": match_intelligence_status} if comp.is_club_competition else {}),
+                **({"measured_xg_status": measured_xg_status} if measured_xg_status is not None else {}),
                 "archived_results": archived_results,
                 "reconstructed_results": reconstructed_results,
                 "snapshot_predictions": snapshot_predictions,
@@ -375,12 +415,21 @@ def run_maintenance(
             quotes = _bulk_quotes(odds_provider, comp)
         except Exception as exc:
             budget_blocked = isinstance(exc, ProviderBudgetExceeded)
+            current = observation_time()
             if comp.is_club_competition:
                 _record_discovery(cache_collection, comp, current, "failed", error=str(exc))
             for event_id, (fixture, due) in due_by_event.items():
                 for bucket in due[:-1]:
                     mark_bucket(cache_collection, comp, event_id, bucket, status="unavailable", observed_at=current, error="missed")
-                mark_bucket(cache_collection, comp, event_id, due[-1], status="failed", observed_at=current, error=str(exc))
+                retry_at = None
+                if (comp.is_club_competition and due[-1] == "t15m" and isinstance(exc, OddsProviderTemporaryError)
+                        and "t15m" not in (event_states.get(event_id) or {})):
+                    kickoff = fixture.get("commence_time") or (fixture.get("raw_match") or {}).get("commence_time")
+                    earliest_retry = current + CLOSE_QUOTE_RETRY_DELAY
+                    if earliest_retry < parse_time(kickoff) - timedelta(minutes=15):
+                        retry_at = earliest_retry
+                mark_bucket(cache_collection, comp, event_id, due[-1], status="failed", observed_at=current,
+                            error=str(exc), retry_at=retry_at)
             predictions_updated = _persist_club_predictions(
                 cache_collection, comp, math_engine, clubelo_status
             )
@@ -401,6 +450,7 @@ def run_maintenance(
                 "fixture_status": fixture_status,
                 "clubelo_status": clubelo_status,
                 **({"match_intelligence_status": match_intelligence_status} if comp.is_club_competition else {}),
+                **({"measured_xg_status": measured_xg_status} if measured_xg_status is not None else {}),
                 "archived_results": archived_results,
                 "reconstructed_results": reconstructed_results,
                 "snapshot_predictions": snapshot_predictions,
@@ -419,7 +469,9 @@ def run_maintenance(
         available_by_event = {}
         for fixture in fixtures:
             event_id = str(fixture.get("id") or fixture.get("event_id") or "")
-            match = lookup.get(event_id) or _match_by_names(lookup, fixture)
+            match = lookup.get(event_id)
+            if not match or (comp.is_club_competition and not _quote_kickoff_matches(match, fixture)):
+                match = _match_by_names(lookup, fixture)
             odds = _extract_odds(match) if match else {}
             if event_id and match:
                 available_by_event[event_id] = (match, odds)
@@ -435,7 +487,8 @@ def run_maintenance(
                 # Missing provider events do not become invented observations.
                 if quote is not None:
                     append_odds_snapshot(cache_collection, comp, event_id, "manual", current, odds,
-                                         status="fresh" if odds else "unavailable")
+                                         status="fresh" if odds else "unavailable",
+                                         kickoff_at=kickoff if comp.is_club_competition else None)
         for event_id, (fixture, due) in due_by_event.items():
             # Missing historical windows become explicit missed buckets; only
             # the current (closest-to-kickoff) observation is recorded.
@@ -443,15 +496,18 @@ def run_maintenance(
                 mark_bucket(cache_collection, comp, event_id, bucket, status="unavailable", observed_at=current, error="missed")
             match, odds = available_by_event.get(event_id, (None, {}))
             observed_bucket = due[-1]
+            kickoff = fixture.get("commence_time") or (fixture.get("raw_match") or {}).get("commence_time")
+            snapshot_kickoff = kickoff if comp.is_club_competition else None
             if match is None:
                 append_odds_snapshot(
                     cache_collection, comp, event_id, observed_bucket, current, {}, status="unavailable",
-                    error="event not returned by odds provider",
+                    error="event not returned by odds provider", kickoff_at=snapshot_kickoff,
                 )
                 mark_bucket(cache_collection, comp, event_id, observed_bucket, status="unavailable", observed_at=current, error="event not returned by odds provider")
             else:
                 snapshot_status = "fresh" if odds else "unavailable"
-                append_odds_snapshot(cache_collection, comp, event_id, observed_bucket, current, odds, status=snapshot_status)
+                append_odds_snapshot(cache_collection, comp, event_id, observed_bucket, current, odds,
+                                     status=snapshot_status, kickoff_at=snapshot_kickoff)
                 mark_bucket(cache_collection, comp, event_id, observed_bucket, status="fresh" if odds else "unavailable", observed_at=current)
                 if odds:
                     _store_fixture_odds(cache_collection, comp, event_id, odds, match, current)
@@ -473,6 +529,7 @@ def run_maintenance(
             "fixture_status": fixture_status,
             "clubelo_status": clubelo_status,
             **({"match_intelligence_status": match_intelligence_status} if comp.is_club_competition else {}),
+            **({"measured_xg_status": measured_xg_status} if measured_xg_status is not None else {}),
             "archived_results": archived_results,
             "reconstructed_results": reconstructed_results,
             "snapshot_predictions": snapshot_predictions,
@@ -490,6 +547,16 @@ def run_maintenance(
         cache_collection.delete_one({"_id": lease_id, "lease_token": lease_token})
 
 
+def _close_quote_retry_due(claimed, kickoff, current):
+    close = claimed.get("t15m") if isinstance(claimed, dict) else None
+    if not isinstance(close, dict) or close.get("status") != "failed" or not close.get("retry_at"):
+        return False
+    try:
+        return parse_time(close["retry_at"]) <= current < parse_time(kickoff) - timedelta(minutes=15)
+    except (TypeError, ValueError):
+        return False
+
+
 def _renew_maintenance_lease(cache, lease_id, token, current, seconds):
     result = cache.update_one({"_id": lease_id, "lease_token": token},
         {"$set": {"lease_until": (current + timedelta(seconds=seconds)).isoformat()}}, upsert=False)
@@ -502,7 +569,7 @@ def _freeze_due_forecasts(cache_collection, archive_collections, math_engine, co
     archive = collection_for(archive_collections, competition)
     archive_cached_model_tips(archive, cache_collection, competition, now=now)
     return freeze_due_comparisons(
-        PredictionService(math_engine), cache_collection, archive, competition, now,
+        PredictionService.for_competition(math_engine, competition, cache_collection=cache_collection), cache_collection, archive, competition, now,
     )
 
 
@@ -582,7 +649,7 @@ def _refresh_standings(cache_collection, competition, fetcher, current, *, manua
         }
 
 
-def _recent_club_fixtures(cache_collection, competition, current):
+def _recent_club_fixtures(cache_collection, competition, current, *, close_quote_refresh=False):
     if not competition.is_club_competition:
         return None
     document = find_competition_document(cache_collection, competition, "matches_cache") or {}
@@ -590,17 +657,28 @@ def _recent_club_fixtures(cache_collection, competition, current):
     if document.get("status") != "fresh" or not isinstance(fixtures, list) or not fixtures:
         return None
     try:
-        age = current - parse_time(document["observed_at"])
+        observed = parse_time(document["observed_at"])
     except (KeyError, TypeError, ValueError):
         return None
-    live = any(
-        not fixture.get("completed")
-        and (kickoff := parse_time(fixture.get("commence_time") or (fixture.get("raw_match") or {}).get("commence_time")))
-        and kickoff - timedelta(hours=1) <= current
-        for fixture in fixtures if fixture.get("commence_time") or (fixture.get("raw_match") or {}).get("commence_time")
-    )
+    live = False
+    for fixture in fixtures:
+        if fixture.get("completed") or fixture.get("actual_score"):
+            continue
+        try:
+            kickoff = parse_time(fixture.get("commence_time") or (fixture.get("raw_match") or {}).get("commence_time"))
+        except (TypeError, ValueError):
+            continue
+        if close_quote_refresh:
+            deadline = kickoff - timedelta(minutes=15)
+            window_start = deadline - timedelta(minutes=CLOSE_QUOTE_LEAD_MINUTES)
+            if observed < window_start <= current < deadline:
+                return None
+        if kickoff - timedelta(hours=1) <= current:
+            live = True
+            if not close_quote_refresh:
+                break
     interval = FIXTURE_LIVE_INTERVAL if live else DISCOVERY_INTERVAL
-    if not timedelta(0) <= age < interval:
+    if not timedelta(0) <= current - observed < interval:
         return None
     return {
         "status": "fresh", "source": "cache", "observed_at": document["observed_at"],
@@ -620,12 +698,10 @@ def _recent_club_ratings(cache_collection, competition, current):
     return document if timedelta(0) <= age < interval else None
 
 
-def _persist_club_predictions(cache_collection, competition, math_engine, clubelo_status) -> int:
+def _persist_club_predictions(cache_collection, competition, math_engine, clubelo_status, *, match_ids=None) -> int:
     """Persist open club fixture predictions for cache-only public reads."""
     comp = get_competition(competition)
     if not comp.is_club_competition or math_engine is None:
-        return 0
-    if not isinstance(clubelo_status, dict) or clubelo_status.get("status") not in {"fresh", "stale"}:
         return 0
     document = find_competition_document(cache_collection, comp, "matches_cache") or {}
     fixtures = document.get("data")
@@ -653,9 +729,13 @@ def _persist_club_predictions(cache_collection, competition, math_engine, clubel
     matches = [
         match for match in fixtures
         if isinstance(match, dict) and not _is_completed_match(match)
+        and (match_ids is None or str(match.get("id") or match.get("event_id")) in match_ids)
     ]
     if not matches:
         return 0
+    if comp.id == "epl2026":
+        from src.services.epl_model_refresh import refresh_epl_goal_model
+        refresh_epl_goal_model(cache_collection)
     _enrich_edge(matches, math_engine, None, comp, cache_collection)
 
     updated = 0
@@ -709,6 +789,29 @@ def _valid_model_probabilities(value) -> bool:
     )
 
 
+def _native_goal_tip_is_timely(fixture, competition, kickoff, observed):
+    competition_id = get_competition(competition).id
+    version = _GOAL_TIP_VERSIONS.get(competition_id)
+    if (fixture.get("source_mode") != "team-strength" or not version or fixture.get("model_version") != version
+            or fixture.get("status") not in {"fresh", "stale"}
+            or not _valid_model_probabilities(fixture.get("probabilities"))):
+        return False
+    context = fixture.get("match_context") or fixture.get("context")
+    provenance = fixture.get("input_provenance")
+    source = provenance.get("team_strength") if isinstance(provenance, Mapping) else None
+    if not isinstance(context, Mapping) or not isinstance(source, Mapping):
+        return False
+    try:
+        model_available = parse_time(source.get("observed_at"))
+        return (
+            context.get("competition") == competition_id and context.get("stage") == "league"
+            and parse_time(context.get("commence_time")) == kickoff
+            and bool(source.get("model_sha256")) and model_available <= observed <= kickoff - timedelta(minutes=15)
+        )
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def archive_pre_match_club_predictions(archive_collections, cache_collection, competition, *, now=None) -> int:
     """Archive existing club cache predictions before kickoff, outside model evaluation."""
     comp = get_competition(competition)
@@ -754,7 +857,15 @@ def archive_pre_match_club_predictions(archive_collections, cache_collection, co
             continue
         if current >= kickoff or observed > current or observed >= kickoff:
             continue
-        if fixture.get("source_mode") not in {"odds+elo", "elo-only", "odds-only"}:
+        prediction_context = fixture.get("match_context") or fixture.get("context")
+        if isinstance(prediction_context, Mapping) and prediction_context.get("commence_time"):
+            try:
+                if parse_time(prediction_context["commence_time"]) != kickoff:
+                    continue
+            except (TypeError, ValueError, OverflowError):
+                continue
+        if (fixture.get("source_mode") not in _PROVIDER_TIP_MODES
+                and not _native_goal_tip_is_timely(fixture, comp, kickoff, observed)):
             continue
         if fixture.get("status") not in {"fresh", "stale"}:
             continue
@@ -825,7 +936,14 @@ def archive_pre_match_club_predictions(archive_collections, cache_collection, co
                 old_observed = parse_time(old_observed_value) if old_observed_value is not None else None
             except (TypeError, ValueError, OverflowError):
                 old_observed = None
-            if old_observed is not None and old_observed >= observed:
+            old_kickoff_value = (existing.get("metadata") or {}).get("commence_time")
+            try:
+                kickoff_changed = (
+                    event_id == archive_id and old_kickoff_value is not None and parse_time(old_kickoff_value) != kickoff
+                )
+            except (TypeError, ValueError, OverflowError):
+                kickoff_changed = False
+            if not kickoff_changed and old_observed is not None and old_observed >= observed:
                 continue
             query = {
                 "_id": archive_id,
@@ -838,6 +956,9 @@ def archive_pre_match_club_predictions(archive_collections, cache_collection, co
             else:
                 query["prediction.observed_at"] = {"$exists": False}
             update = {"$set": {f"prediction.{key}": value for key, value in prediction.items()}}
+            if kickoff_changed:
+                query["metadata.commence_time"] = old_kickoff_value
+                update["$set"]["metadata.commence_time"] = str(kickoff_value)
         else:
             query = {"_id": event_id}
             insert_fields = {
@@ -909,7 +1030,8 @@ def _record_discovery(cache_collection, competition, current: datetime, status: 
     )
 
 
-def _refresh_fixtures(cache_collection, competition, fetcher, current, *, manual=False, observed_at_fn=None) -> dict:
+def _refresh_fixtures(cache_collection, competition, fetcher, current, *, manual=False, observed_at_fn=None,
+                      store_espn_odds=False, espn_before_cutoff=False) -> dict:
     """Refresh the fixture skeleton without collecting paid enrichment."""
     comp = get_competition(competition)
     fetch_now = current
@@ -949,6 +1071,8 @@ def _refresh_fixtures(cache_collection, competition, fetcher, current, *, manual
         for item in previous_data
         if isinstance(item, dict) and (item.get("id") or item.get("event_id"))
     }
+    espn_quote_ids = []
+    rescheduled = set()
     for fixture in fixtures:
         if not isinstance(fixture, dict):
             continue
@@ -956,11 +1080,26 @@ def _refresh_fixtures(cache_collection, competition, fetcher, current, *, manual
         if not event_id:
             continue
         match = dict(existing.get(event_id) or {})
+        if comp.is_club_competition and match.get("commence_time") and fixture.get("commence_time"):
+            try:
+                moved = parse_time(match["commence_time"]) != parse_time(fixture["commence_time"])
+            except (TypeError, ValueError):
+                moved = False
+            if moved:
+                rescheduled.add(event_id)
+                match["odds_schedule_changed_at"] = current.isoformat()
+                for key in ("odds", "odds_status", "odds_observed_at", "odds_provenance",
+                            "espn_prematch_odds", "paid_prematch_odds", "bookmakers"):
+                    match.pop(key, None)
         match.update({key: fixture.get(key) for key in (
             "id", "home_team", "away_team", "home_team_id", "away_team_id", "provider_namespace", "home_logo", "away_logo",
-            "commence_time", "round", "completed", "actual_score",
+            "commence_time", "round", "completed", "result_status", "actual_score", "stage", "leg", "tie_id",
+            "first_leg_score", "score_90", "score_aet", "is_ko_phase",
         ) if key in fixture})
         raw_match = dict(match.get("raw_match") or {})
+        if event_id in rescheduled:
+            for key in ("odds", "odds_status", "odds_observed_at", "odds_provenance", "bookmakers"):
+                raw_match.pop(key, None)
         raw_match.update({
             "id": event_id,
             "home_team": match.get("home_team"),
@@ -971,12 +1110,19 @@ def _refresh_fixtures(cache_collection, competition, fetcher, current, *, manual
         if match.get("bookmakers"):
             raw_match["bookmakers"] = match["bookmakers"]
         match["raw_match"] = raw_match
+        if store_espn_odds and _use_espn_odds(match, fixture, current, before_cutoff=espn_before_cutoff):
+            espn_quote_ids.append(event_id)
         match.setdefault("status", "unavailable")
         match.setdefault("source", "cache")
         existing[event_id] = match
     data = sorted(existing.values(), key=lambda item: item.get("commence_time", ""))
     changed = data != previous_data
     with _club_view_write(cache_collection, comp):
+        if rescheduled:
+            cache_collection.update_one(
+                {"_id": competition_document_id(comp, "odds_bucket_state")},
+                {"$set": {f"events.{event_id}": {} for event_id in rescheduled}}, upsert=True,
+            )
         cache_collection.update_one(
             {"_id": competition_document_id(comp, "matches_cache")},
             {"$set": {
@@ -991,12 +1137,18 @@ def _refresh_fixtures(cache_collection, competition, fetcher, current, *, manual
         )
     if changed:
         _invalidate_ucl_simulation_cache(cache_collection, comp)
+    goal_model_status = None
+    if comp.id == "epl2026":
+        from src.services.epl_model_refresh import refresh_epl_goal_model
+        goal_model_status = refresh_epl_goal_model(cache_collection, now=current, observed_at_fn=observed_at_fn)
     return {
         "status": "fresh",
         "source": "espn",
         "observed_at": current.isoformat(),
         "fixtures": len(data),
         "changed": changed,
+        **({"goal_model_status": goal_model_status} if goal_model_status is not None else {}),
+        **({"espn_quote_ids": espn_quote_ids} if espn_quote_ids else {}),
     }
 
 
@@ -1017,22 +1169,25 @@ def _quote_lookup(quotes) -> dict:
 
 def _match_by_names(lookup, fixture):
     home, away = fixture.get("home_team"), fixture.get("away_team")
-    fixture_kickoff = fixture.get("commence_time") or (fixture.get("raw_match") or {}).get("commence_time")
     for quote in lookup.values():
         same_teams = (
             _normalise_team(quote.get("home_team")) == _normalise_team(home)
             and _normalise_team(quote.get("away_team")) == _normalise_team(away)
         )
-        quote_kickoff = quote.get("commence_time")
-        try:
-            same_kickoff = not fixture_kickoff or not quote_kickoff or abs(
-                (parse_time(fixture_kickoff) - parse_time(quote_kickoff)).total_seconds()
-            ) <= 300
-        except (TypeError, ValueError):
-            same_kickoff = False
-        if same_teams and same_kickoff:
+        if same_teams and _quote_kickoff_matches(quote, fixture):
             return quote
     return None
+
+
+def _quote_kickoff_matches(quote, fixture):
+    fixture_kickoff = fixture.get("commence_time") or (fixture.get("raw_match") or {}).get("commence_time")
+    quote_kickoff = quote.get("commence_time")
+    if not fixture_kickoff or not quote_kickoff:
+        return True
+    try:
+        return abs((parse_time(fixture_kickoff) - parse_time(quote_kickoff)).total_seconds()) <= 300
+    except (TypeError, ValueError):
+        return False
 
 
 def _extract_odds(quote):
@@ -1068,6 +1223,71 @@ def _normalise_team(value):
     return " ".join(TEAM_MAPPING.get(name, name).casefold().split())
 
 
+def _use_espn_odds(match, fixture, current, *, before_cutoff=False):
+    if match.get("completed") or not fixture.get("espn_odds_observed_at"):
+        return False
+    try:
+        kickoff = parse_time(match.get("commence_time"))
+        observed = parse_time(fixture["espn_odds_observed_at"])
+    except (TypeError, ValueError):
+        return False
+    if kickoff.tzinfo is None or current >= kickoff or source_status("fresh", observed, now=current) != "fresh":
+        return False
+    if before_cutoff and observed > kickoff - timedelta(minutes=15):
+        return False
+    odds = _extract_odds({"odds": fixture.get("espn_odds")})
+    if not odds:
+        return False
+    previous_observed = match.get("odds_observed_at")
+    provider = (match.get("odds_provenance") or {}).get("source")
+    deadline = kickoff - timedelta(minutes=15)
+    keep_display = False
+    if _extract_odds(match) and source_status(match.get("odds_status"), previous_observed, now=current) == "fresh":
+        previous_time = parse_time(previous_observed)
+        if previous_time <= deadline and (provider != "espn" or previous_time >= observed):
+            return False
+        keep_display = provider != "espn" or previous_time >= observed
+    preserved_quote = False
+    if observed <= deadline:
+        preserved = match.get("espn_prematch_odds") or {}
+        try:
+            preserved_time = parse_time(preserved.get("observed_at"))
+        except (TypeError, ValueError):
+            preserved_time = None
+        if (preserved.get("kickoff_at") != kickoff.isoformat() or preserved_time is None
+                or preserved_time.tzinfo is None or not observed <= preserved_time <= deadline):
+            match["espn_prematch_odds"] = {
+                "kickoff_at": kickoff.isoformat(), "odds": odds, "source": "espn",
+                "observed_at": observed.isoformat(), "status": "fresh",
+            }
+            preserved_quote = True
+    if keep_display:
+        return preserved_quote
+    from src.routes.matches import _synth_bookmakers
+    bookmakers = _synth_bookmakers(odds, match.get("home_team"), match.get("away_team"))
+    _apply_fixture_odds(match, odds, {"id": fixture.get("id") or fixture.get("event_id"),
+                                     "bookmakers": bookmakers}, observed, "espn")
+
+    return True
+
+def _apply_fixture_odds(match, odds, quote, observed_at, source):
+    timestamp = observed_at.isoformat()
+    previous_source = (match.get("odds_provenance") or {}).get("source")
+    provenance = {"source": source, "observed_at": timestamp,
+                  "provider_event_id": str(quote.get("id") or quote.get("event_id") or "")}
+    if match.get("commence_time"):
+        provenance["kickoff_at"] = match["commence_time"]
+    match.update(odds=odds, odds_status="fresh", odds_observed_at=timestamp, odds_provenance=provenance,
+                 status="fresh", source_status="fresh", source=source)
+    raw_match = match.setdefault("raw_match", {})
+    raw_match.update(odds_status="fresh", odds_observed_at=timestamp, odds_provenance=provenance)
+    if quote.get("bookmakers"):
+        match["bookmakers"] = raw_match["bookmakers"] = quote["bookmakers"]
+    elif previous_source == "espn" and source == "odds_api":
+        match.pop("bookmakers", None)
+        raw_match.pop("bookmakers", None)
+
+
 def _store_fixture_odds(cache_collection, competition, event_id, odds, quote, observed_at):
     comp = get_competition(competition)
     document = find_competition_document(cache_collection, comp, "matches_cache") or {}
@@ -1075,23 +1295,24 @@ def _store_fixture_odds(cache_collection, competition, event_id, odds, quote, ob
     for match in data:
         if str(match.get("id") or match.get("event_id")) != str(event_id):
             continue
-        match["odds"] = odds
-        match["odds_status"] = "fresh"
-        match["odds_observed_at"] = observed_at.isoformat()
-        match["odds_provenance"] = {
-            "source": "odds_api",
-            "observed_at": observed_at.isoformat(),
-            "provider_event_id": str(quote.get("id") or quote.get("event_id") or ""),
-        }
-        if quote.get("bookmakers"):
-            match["bookmakers"] = quote["bookmakers"]
-            match.setdefault("raw_match", {})["bookmakers"] = quote["bookmakers"]
-        match.setdefault("raw_match", {})["odds_status"] = "fresh"
-        match["raw_match"]["odds_observed_at"] = match["odds_observed_at"]
-        match["raw_match"]["odds_provenance"] = match["odds_provenance"]
-        match["status"] = "fresh"
-        match["source_status"] = "fresh"
-        match["source"] = "odds_api"
+        _apply_fixture_odds(match, odds, quote, observed_at, "odds_api")
+        if comp.is_club_competition and not match.get("completed"):
+            previous = match.get("paid_prematch_odds") or {}
+            try:
+                kickoff = parse_time(match.get("commence_time"))
+                timely = observed_at <= kickoff - timedelta(minutes=15)
+            except (TypeError, ValueError):
+                timely = False
+            if timely and previous.get("kickoff_at") == kickoff.isoformat():
+                try:
+                    timely = observed_at >= parse_time(previous.get("observed_at"))
+                except (TypeError, ValueError):
+                    pass
+            if timely:
+                match["paid_prematch_odds"] = {
+                    "kickoff_at": kickoff.isoformat(), "odds": odds, "source": "odds_api",
+                    "observed_at": observed_at.isoformat(), "status": "fresh", "provenance": match["odds_provenance"],
+                }
         break
     with _club_view_write(cache_collection, comp):
         cache_collection.update_one(
@@ -1117,27 +1338,35 @@ def _sync_completed_results(archive_collection, fixtures, competition, *, cache_
             "away_team": fixture.get("away_team"),
             "home_disp": DISPLAY_MAPPING.get(fixture.get("home_team"), fixture.get("home_team")),
             "away_disp": DISPLAY_MAPPING.get(fixture.get("away_team"), fixture.get("away_team")),
-            "is_ko_phase": _is_ko_round(fixture.get("round", "")),
+            "is_ko_phase": fixture.get("is_ko_phase") is True or _is_ko_round(fixture.get("round", "")),
             "round": fixture.get("round", ""),
             "commence_time": fixture.get("commence_time"),
+            **{key: fixture[key] for key in ("stage", "leg", "tie_id", "first_leg_score", "score_90", "score_aet")
+               if key in fixture},
         })
         prediction = dict(existing.get("prediction") or {"top_tip": None, "max_xp": None})
         post = dict(existing.get("post_match_result") or {})
         algo_tip = prediction.get("top_tip") or prediction.get("model_tip")
         if not algo_tip:
             # Preserve an actual saved value, never recalculate a historical prediction.
+            native_goal_tip = False
             try:
-                from src.services.input_validation import bounded_score
                 cached_tip = bounded_score(fixture.get("model_tip") or fixture.get("top_tip"))
                 observed = parse_time(fixture.get("observed_at"))
                 kickoff = parse_time(fixture.get("commence_time"))
-                eligible = (observed < kickoff and fixture.get("source_mode") in {"odds+elo", "elo-only", "odds-only"})
-            except (TypeError, ValueError):
+                native_goal_tip = _native_goal_tip_is_timely(fixture, competition, kickoff, observed)
+                eligible = native_goal_tip or (observed < kickoff and fixture.get("source_mode") in _PROVIDER_TIP_MODES)
+            except (TypeError, ValueError, OverflowError):
                 eligible = False
             if eligible:
                 recovered = {"top_tip": cached_tip, "model_tip": cached_tip, "algo_tip_source": "saved_cache",
                              "algo_tip_recovered_at": datetime.now(timezone.utc).isoformat(),
                              "algo_tip_input_observed_at": observed.isoformat()}
+                if native_goal_tip:
+                    recovered.update({key: deepcopy(fixture[key]) for key in (
+                        "source", "source_mode", "model_version", "observed_at", "input_provenance",
+                        "context", "probabilities",
+                    ) if key in fixture})
                 if existing:
                     with _club_view_write(cache_collection, competition):
                         archive_collection.update_one(

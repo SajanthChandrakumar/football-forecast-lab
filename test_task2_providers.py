@@ -26,6 +26,26 @@ from src.routes.matches import build_elo_snapshot
 from src.routes.elo_status import init_router as elo_status_router
 
 
+@pytest.mark.parametrize("over_line,under_line,has_totals", [
+    ("o2.5", "u2.5", True),
+    ("o3.5", "u3.5", False),
+    ("o2.5", "u3.5", False),
+])
+def test_espn_odds_keep_only_verified_two_and_a_half_goal_prices(over_line, under_line, has_totals):
+    fixture = {"odds": [{
+        "moneyline": {side: {"close": {"odds": price}} for side, price in (
+            ("home", "-160"), ("draw", "+300"), ("away", "+400"),
+        )},
+        "total": {"over": {"close": {"line": over_line, "odds": "+110"}},
+                  "under": {"close": {"line": under_line, "odds": "-120"}}},
+    }]}
+    odds = espn_data._extract_espn_odds(fixture)
+    assert odds["home"] == pytest.approx(1.625)
+    assert ("over25" in odds and "under25" in odds) is has_totals
+    if has_totals:
+        assert odds["over25"] == pytest.approx(2.1)
+
+
 @pytest.fixture(autouse=True)
 def no_live_budget_store(monkeypatch):
     monkeypatch.setattr(quota_store, "reserve_request", lambda *args, **kwargs: 0)
@@ -115,6 +135,38 @@ def _event(event_id, date):
     }
 
 
+def test_espn_cache_keeps_the_original_time_of_prematch_odds(monkeypatch):
+    observed = datetime(2026, 12, 7, 12, tzinfo=timezone.utc)
+    before = _event("before", "2026-12-08T20:00:00Z")
+    live = _event("live", "2026-12-07T11:00:00Z")
+    for event, state in ((before, "pre"), (live, "in")):
+        comp = event["competitions"][0]
+        comp["status"]["type"]["state"] = state
+        comp["odds"] = [{"moneyline": {side: {"close": {"odds": "+200"}}
+                                      for side in ("home", "draw", "away")}}]
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"events": [before, live]}
+
+    monkeypatch.setattr(espn_data, "_scoreboard_cache", {})
+    monkeypatch.setattr(espn_data.time, "time", lambda: observed.timestamp())
+    opts = dict(competition="ucl2026", days_back=1, days_forward=2, now=observed)
+    espn_data.get_scoreboard(request_get=lambda *args, **kwargs: Response(), **opts)
+    monkeypatch.setattr(espn_data.time, "time", lambda: (observed + timedelta(minutes=1)).timestamp())
+
+    def fail_request(*args, **kwargs):
+        pytest.fail("Should reuse the stored response")
+
+    saved, in_play = espn_data.get_scoreboard(request_get=fail_request, **opts)
+    assert saved["espn_odds_observed_at"] == observed.isoformat()
+    assert in_play["id"] == "live"
+    assert "espn_odds_observed_at" not in in_play
+
+
 def test_ucl_espn_uses_calendar_years_filters_dates_and_deduplicates(monkeypatch):
     calls = []
     base = datetime(2026, 12, 31, tzinfo=timezone.utc)
@@ -151,6 +203,41 @@ def test_ucl_espn_uses_calendar_years_filters_dates_and_deduplicates(monkeypatch
     assert [call[1]["dates"] for call in calls] == ["2026", "2027"]
     assert all("uefa.champions" in call[0] for call in calls)
     assert [event["id"] for event in events] == ["same", "other"]
+
+
+def test_espn_ucl_return_leg_uses_confirmed_first_leg_in_current_orientation(monkeypatch):
+    first = _event("first", "2026-02-17T20:00:00Z")
+    second = _event("second", "2026-02-25T20:00:00Z")
+    for event, leg in ((first, 1), (second, 2)):
+        event["season"] = {"year": 2025, "slug": "knockout-round-playoffs"}
+        match = event["competitions"][0]
+        match["leg"] = {"value": leg}
+        for side, team in zip(match["competitors"], (("1", "Arsenal"), ("2", "Chelsea"))[::(1 if leg == 1 else -1)],
+                              strict=True):
+            side["team"] = {"id": team[0], "displayName": team[1]}
+        match["status"] = {"type": {"completed": leg == 1, "detail": "FT" if leg == 1 else "Scheduled"}}
+    for side, score in zip(first["competitions"][0]["competitors"], ("2", "0"), strict=True):
+        side["score"] = score
+    monkeypatch.setattr(espn_data, "_fetch_scoreboard_dates", lambda *args, **kwargs: (0., [second, first]))
+    fixtures = espn_data.get_scoreboard(competition="ucl2026", now=datetime(2026, 2, 23, tzinfo=timezone.utc))
+    before, after = sorted(fixtures, key=lambda row: row["commence_time"])
+    assert before["leg"] == "first"
+    assert before["score_90"] == "2:0"
+    assert after["leg"] == "second"
+    assert after["stage"] == "playoff"
+    assert before["tie_id"] == after["tie_id"]
+    assert after["first_leg_score"] == "0:2"
+    assert "score_90" not in after
+
+
+def test_espn_ucl_regulation_score_counts_stoppage_and_excludes_shootout():
+    def goal(team, minute, shootout=False):
+        return {"team": {"id": team}, "scoringPlay": True, "shootout": shootout,
+                "clock": {"displayValue": minute}}
+    events = [goal("1", "90'+8'"), goal("2", "105'+1'"), goal("2", "120'+1'", shootout=True)]
+    read = espn_data._ucl_regulation_score
+    assert read({"details": events}, {"id": "1"}, {"id": "2"}, "1:1") == "1:0"
+    assert read({"details": events[:-2]}, {"id": "1"}, {"id": "2"}, "1:1") is None
 
 
 def test_wc_espn_keeps_its_single_range_request(monkeypatch):
@@ -596,6 +683,48 @@ def test_maintenance_fixture_refresh_preserves_cached_odds_and_predictions():
     assert refreshed["prediction"] == old_prediction
 
 
+def test_club_maintenance_uses_observed_espn_odds_when_the_primary_market_is_missing():
+    from src.math_engine import MathEngine
+
+    now = datetime(2026, 12, 7, 12, tzinfo=timezone.utc)
+    kickoff = now + timedelta(days=1)
+    price_time = now - timedelta(minutes=2)
+    prices = {"home": 2.5, "draw": 3.9, "away": 2.6}
+    primary = {"home": 2.2, "draw": 3.4, "away": 3.5}
+    fixture = {"home_team": "Arsenal", "away_team": "Chelsea", "commence_time": kickoff.isoformat(),
+               "round": "league phase", "espn_odds": prices, "espn_odds_observed_at": price_time.isoformat()}
+    active_match = {**fixture, "id": "espn-fallback"}
+    cached_match = {**fixture, "id": "espn-primary", "odds": primary, "odds_status": "fresh",
+                    "odds_observed_at": (now - timedelta(minutes=5)).isoformat(),
+                    "odds_provenance": {"source": "odds_api"}}
+    archived_match = {**fixture, "id": "espn-final", "completed": True, "actual_score": "2:0"}
+    elo = {"_id": "ucl2026:elo_ratings", "source": "clubelo", "status": "fresh",
+           "observed_at": price_time.isoformat(),
+           "rows": [{"team": "Arsenal", "elo_rating": 1850.}, {"team": "Chelsea", "elo_rating": 1750.}]}
+    cache = MemoryCollection([elo, {"_id": "ucl2026:matches_cache", "data": [cached_match]}])
+
+    class Provider:
+        def get_competition_odds(self, competition, market):
+            return []
+
+    engine = MathEngine.__new__(MathEngine)
+    engine.team_forms = {}
+    run_maintenance(cache, Provider(), competition="ucl2026", now=now, math_engine=engine,
+                    fixture_fetcher=lambda **kwargs: [active_match, cached_match, archived_match],
+                    clubelo_ingestor=lambda *args, **kwargs: elo)
+
+    rows = {row["id"]: row for row in cache.find_one({"_id": "ucl2026:matches_cache"})["data"]}
+    captured = rows["espn-fallback"]
+    assert captured["odds"] == prices
+    assert captured["odds_observed_at"] == price_time.isoformat()
+    assert captured["odds_provenance"]["source"] == "espn"
+    assert captured["input_provenance"]["odds"]["source"] == "espn"
+    assert captured["source_mode"] == "odds-only"
+    assert captured["model_tip"]
+    assert rows["espn-primary"]["odds"] == primary
+    assert rows["espn-final"].get("odds") is None
+
+
 def test_append_only_snapshots_and_t15_selector_use_observation_time():
     cache = MemoryCollection()
     kickoff = datetime(2026, 9, 10, 18, tzinfo=timezone.utc)
@@ -621,6 +750,40 @@ def test_append_only_snapshots_and_t15_selector_use_observation_time():
     selected = select_t15_snapshot(cache.inserts, kickoff)
     assert selected["odds"]["home"] == 2.0
     assert selected["bucket"] == "t24h"
+
+
+@pytest.mark.parametrize("competition", ["epl2026", "ucl2026"])
+def test_club_maintenance_captures_close_quotes_before_the_deadline(competition):
+    kickoff = datetime(2026, 9, 10, 18, tzinfo=timezone.utc)
+    now = kickoff - timedelta(minutes=20)
+    fixture = {"id": "e1", "commence_time": kickoff.isoformat(),
+               "home_team": "Arsenal", "away_team": "Manchester City"}
+    prior = {bucket: {"status": "fresh"} for bucket in BUCKET_OFFSETS if bucket != "t15m"}
+    cache = MemoryCollection([
+        {"_id": competition_document_id(competition, "matches_cache"), "data": [fixture]},
+        {"_id": competition_document_id(competition, "odds_bucket_state"), "events": {"e1": prior}},
+        {"_id": competition_document_id(competition, "odds_discovery_state"),
+         "observed_at": (now - timedelta(hours=1)).isoformat()},
+    ])
+
+    class Provider:
+        calls = 0
+
+        def get_competition_odds(self, competition, market):
+            self.calls += 1
+            return [{**fixture, "odds": {"home": 2.0, "draw": 3.4, "away": 4.1}}]
+
+    provider = Provider()
+    before = run_maintenance(cache, provider, competition=competition, now=now - timedelta(minutes=1))
+    assert before["provider_calls"] == 0
+    at_window = run_maintenance(cache, provider, competition=competition, now=now)
+    assert at_window["buckets"] == ["t15m"]
+    snapshot = select_t15_snapshot((r for r in cache.inserts if r.get("bucket")), kickoff)
+    assert snapshot is not None
+    assert snapshot["observed_at"] == now.isoformat()
+    assert snapshot["odds"]["home"] == 2.0
+    run_maintenance(cache, provider, competition=competition, now=kickoff - timedelta(minutes=15))
+    assert provider.calls == 1
 
 
 def test_maintenance_missed_buckets_are_not_backfilled_and_bulk_call_is_capped():
@@ -1015,3 +1178,69 @@ def test_maintenance_route_requires_bearer_secret_and_supports_idempotency():
     response = endpoint(request({"Authorization": "Bearer test-secret"}), force=True)
     assert response["provider_calls"] == 0
     assert provider.calls == 0
+
+
+@pytest.mark.parametrize("mode", ["success", "repeated_timeout", "expired", "quota_response"])
+def test_close_quote_retries_once_only_after_a_transient_error_and_before_cutoff(monkeypatch, mode):
+    competition = "epl2026"
+    kickoff = datetime(2026, 9, 10, 18, tzinfo=timezone.utc)
+    first = kickoff - timedelta(minutes=20)
+    fixture = {"id": "e1", "commence_time": kickoff.isoformat(),
+               "home_team": "Arsenal", "away_team": "Manchester City"}
+    cache = MemoryCollection([
+        {"_id": competition_document_id(competition, "matches_cache"), "data": [fixture]},
+        {"_id": competition_document_id(competition, "odds_bucket_state"),
+         "events": {"e1": {"t75m": {"status": "fresh"}}}},
+        {"_id": competition_document_id(competition, "odds_discovery_state"),
+         "observed_at": (first - timedelta(hours=1)).isoformat()},
+    ])
+    calls = []
+
+    class Response:
+        headers = {}
+        status_code = 200 if mode != "quota_response" else 429
+
+        def json(self):
+            return [{**fixture, "odds": {"home": 2.1, "draw": 3.4, "away": 4.2}}]
+
+    def get(*args, **kwargs):
+        calls.append(1)
+        if mode == "repeated_timeout" or (len(calls) == 1 and mode != "quota_response"):
+            raise requests.Timeout("temporary outage")
+        return Response()
+
+    monkeypatch.setenv("ODDS_API_KEY", "testing-only")
+    monkeypatch.setattr("src.odds_engine.requests.get", get)
+    monkeypatch.setattr("src.odds_engine.write_quota", lambda *_: None)
+    provider = OddsApiEngine()
+    assert run_maintenance(cache, provider, competition=competition, now=first)["status"] == "failed"
+    assert run_maintenance(cache, provider, competition=competition,
+                           now=first + timedelta(seconds=30))["provider_calls"] == 0
+
+    retry_time = kickoff - timedelta(minutes=14) if mode == "expired" else first + timedelta(minutes=1)
+    run_maintenance(cache, provider, competition=competition, now=retry_time)
+    run_maintenance(cache, provider, competition=competition, now=retry_time + timedelta(minutes=1))
+
+    assert len(calls) == (2 if mode in {"success", "repeated_timeout"} else 1)
+    snapshot = select_t15_snapshot([r for r in cache.inserts if r.get("bucket")], kickoff)
+    if mode == "success":
+        assert snapshot is not None
+        assert snapshot["observed_at"] == retry_time.isoformat()
+    else:
+        assert snapshot is None
+
+
+def test_clubelo_parser_supplements_top_100_with_published_country_ratings():
+    html = '''<script>var vegaJson = {"datasets":{"top":[{"Name":"Arsenal","Elo":2023.7269}]}};</script>
+    <table>
+      <tr><td><small>2</small><a href="/Arsenal"><span class="NonAst">ARS</span><span class="Ast">Arsenal</span></a></td><td>2024</td></tr>
+      <tr><td><small>152</small><a href="/Hull"><span class="NonAst">HUL</span><span class="Ast">Hull</span></a></td><td>1684</td></tr>
+      <tr><td><small>455</small><a href="/sabah-fk"><span class="NonAst">SAB</span><span class="Ast">Sabah FK</span></a></td><td>1564</td></tr>
+      <tr><td><span class="Ast">Unestablished Club</span></td><td>1500p</td></tr>
+    </table>'''
+    rows = parse_clubelo_html(html)
+    assert {r['team']: r['elo'] for r in rows} == {'Arsenal': 2023.7269, 'Hull': 1684., 'Sabah FK': 1564.}
+    assert next(r for r in rows if r['team'] == 'Hull')['rank'] == 152
+    assert len(rows) == 3
+    country_only = html[html.index('<table>'):]
+    assert {r['team'] for r in parse_clubelo_html(country_only)} == {'Arsenal', 'Hull', 'Sabah FK'}

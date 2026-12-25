@@ -7,8 +7,11 @@ already consumes. ESPN is the only source that returns completed fixtures
 (The Odds API drops games once they kick off), so it is the fixture
 skeleton; odds are layered on top from The Odds API where available.
 """
+import math
 import os
+import re
 import time
+from collections import defaultdict
 import requests
 from datetime import date, datetime, timedelta, timezone
 
@@ -74,7 +77,7 @@ def _american_to_decimal(american) -> float | None:
         a = float(american)
     except (TypeError, ValueError):
         return None
-    if a == 0:
+    if not math.isfinite(a) or a == 0:
         return None
     return 1 + (a / 100.0) if a > 0 else 1 + (100.0 / abs(a))
 
@@ -110,7 +113,7 @@ def _fetch_scoreboard_dates(
     competition=None,
     request_get=None,
     use_cache: bool = True,
-) -> list[dict]:
+) -> tuple[float, list[dict]]:
     comp = get_competition(competition)
     endpoint = _scoreboard_endpoint(competition)
     params = {"dates": dates}
@@ -120,12 +123,40 @@ def _fetch_scoreboard_dates(
     key = f"{endpoint}|{tuple(sorted(params.items()))}"
     cached = _scoreboard_cache.get(key) if use_cache else None
     if cached and time.time() - cached[0] < _SCOREBOARD_TTL:
-        return cached[1]
+        return cached
     resp = (request_get or requests.get)(endpoint, params=params, timeout=10)
     resp.raise_for_status()
     events = resp.json().get("events", []) or []
-    _scoreboard_cache[key] = (time.time(), events)
-    return events
+    result = (time.time(), events)
+    _scoreboard_cache[key] = result
+    return result
+
+
+def espn_paired_price_nodes(market: dict, sides: tuple[str, str]) -> tuple[dict, dict] | None:
+    first, second = (market.get(side) or {} for side in sides)
+    for phase in ("close", "open"):
+        left, right = first.get(phase), second.get(phase)
+        if left and right and left.get("odds") and right.get("odds"):
+            return left, right
+    return None
+
+
+def espn_total_market(offer: dict) -> tuple[float, float, float] | None:
+    nodes = espn_paired_price_nodes(offer.get("total") or {}, ("over", "under"))
+    if nodes is None:
+        return None
+    over_line, under_line = [node.get("line") for node in nodes]
+    if over_line is None and under_line is None:
+        over_line = under_line = offer.get("overUnder")
+    try:
+        over_point = float(str(over_line).strip().lower().removeprefix("o"))
+        under_point = float(str(under_line).strip().lower().removeprefix("u"))
+    except ValueError:
+        return None
+    over, under = (_american_to_decimal(node.get("odds")) for node in nodes)
+    if not math.isfinite(over_point) or over_point <= 0 or over_point != under_point or not (over and under):
+        return None
+    return over_point, over, under
 
 
 def _extract_espn_odds(comp: dict) -> dict | None:
@@ -135,25 +166,61 @@ def _extract_espn_odds(comp: dict) -> dict | None:
     if not o:
         return None
     ml = o.get("moneyline") or {}
-    total = o.get("total") or {}
 
     def _ml(side):
         node = (ml.get(side) or {}).get("close") or (ml.get(side) or {}).get("open") or {}
-        return _american_to_decimal(node.get("odds"))
-
-    def _ou(side):
-        node = (total.get(side) or {}).get("close") or (total.get(side) or {}).get("open") or {}
         return _american_to_decimal(node.get("odds"))
 
     home, draw, away = _ml("home"), _ml("draw"), _ml("away")
     if not (home and draw and away):
         return None
     out = {"home": home, "draw": draw, "away": away}
-    over, under = _ou("over"), _ou("under")
-    if over and under:
-        out["over25"] = over
-        out["under25"] = under
+    total = espn_total_market(o)
+    if total is not None and total[0] == 2.5:
+        out["over25"], out["under25"] = total[1:]
     return out
+
+
+_GOAL_MINUTE = re.compile(r"([0-9]{1,3})['’](?:\+[0-9]{1,2}['’])?")
+
+
+def _ucl_regulation_score(match, home, away, actual_score):
+    """Read the regulation score only if goal events reconcile to the result."""
+    ids = [str(side.get("id") or (side.get("team") or {}).get("id") or "") for side in (home, away)]
+    if not all(ids) or ids[0] == ids[1] or not match.get("details"):
+        return None
+    at_full_time = [0, 0]
+    totals = [0, 0]
+    for event in match["details"]:
+        if not event.get("scoringPlay") or event.get("shootout"):
+            continue
+        team_id = str((event.get("team") or {}).get("id") or "")
+        minute = _GOAL_MINUTE.fullmatch(str((event.get("clock") or {}).get("displayValue") or ""))
+        if team_id not in ids or minute is None or not 1 <= int(minute[1]) <= 120:
+            return None
+        side = ids.index(team_id)
+        totals[side] += 1
+        at_full_time[side] += int(int(minute[1]) <= 90)
+    if ":".join(map(str, totals)) == actual_score:
+        return ":".join(map(str, at_full_time))
+    return None
+
+
+def _link_ucl_legs(fixtures):
+    first_legs = defaultdict(list)
+    for fixture in fixtures:
+        if fixture.get("leg") == "first" and fixture.get("tie_id") and fixture.get("score_90"):
+            first_legs[fixture["tie_id"]].append(fixture)
+    for fixture in fixtures:
+        if fixture.get("leg") != "second" or not fixture.get("tie_id"):
+            continue
+        prior = [first for first in first_legs[fixture["tie_id"]]
+                 if first["commence_time"] < fixture["commence_time"]
+                 and first["home_team_id"] == fixture["away_team_id"]
+                 and first["away_team_id"] == fixture["home_team_id"]]
+        if len(prior) == 1:
+            home, away = prior[0]["score_90"].split(":")
+            fixture["first_leg_score"] = f"{away}:{home}"
 
 
 def get_scoreboard(
@@ -193,7 +260,7 @@ def get_scoreboard(
     last_request_error = None
     for dates in date_queries:
         try:
-            events = _fetch_scoreboard_dates(
+            observed_at, events = _fetch_scoreboard_dates(
                 dates,
                 competition=competition,
                 request_get=request_get,
@@ -215,13 +282,15 @@ def get_scoreboard(
                 continue
             event_id = str(event.get("id", ""))
             if event_id:
-                events_by_id[event_id] = event
+                events_by_id[event_id] = (event, observed_at)
 
     if last_request_error is not None and (require_complete or not successful_windows):
         raise last_request_error
 
     out = []
-    for e in events_by_id.values():
+    if resolved_competition.id == "ucl2026":
+        from src.services.prediction import infer_stage
+    for e, observed_at in events_by_id.values():
         comp = (e.get("competitions") or [{}])[0]
         status_type = (comp.get("status") or {}).get("type") or {}
         completed = bool(status_type.get("completed"))
@@ -253,6 +322,21 @@ def get_scoreboard(
             if hs is not None and as_ is not None:
                 actual_score = f"{hs}:{as_}"
 
+        espn_odds = _extract_espn_odds(comp)
+        ucl_context = {}
+        if resolved_competition.id == "ucl2026":
+            stage = infer_stage(round_name)
+            leg = {"1": "first", "2": "second"}.get(str((comp.get("leg") or {}).get("value")), "single")
+            ucl_context.update(stage=stage, leg=leg, is_ko_phase=stage != "league")
+            year, home_id, away_id = (e.get("season") or {}).get("year"), home_team.get("id"), away_team.get("id")
+            if stage != "league" and leg != "single" and year and home_id and away_id and home_id != away_id:
+                ucl_context["tie_id"] = ":".join((str(year), stage, *sorted((str(home_id), str(away_id)))))
+            if actual_score:
+                regulation = actual_score if detail == "FT" else _ucl_regulation_score(comp, home, away, actual_score)
+                if regulation is not None:
+                    ucl_context["score_90"] = regulation
+                if detail in {"AET", "PEN", "FT-Pens"}:
+                    ucl_context["score_aet"] = actual_score
         out.append({
             "id": str(e.get("id", "")),
             "home_team": home_name,
@@ -265,9 +349,16 @@ def get_scoreboard(
             "commence_time": e.get("date", ""),
             "round": round_name,
             "completed": is_final,
+            "result_status": detail if is_final else None,
             "actual_score": actual_score,
-            "espn_odds": _extract_espn_odds(comp),
+            "espn_odds": espn_odds,
+            **ucl_context,
+            **({"espn_odds_observed_at": datetime.fromtimestamp(observed_at, timezone.utc).isoformat()}
+               if resolved_competition.is_club_competition and espn_odds
+               and status_type.get("state") == "pre" and not completed else {}),
         })
+    if resolved_competition.id == "ucl2026":
+        _link_ucl_legs(out)
     return out
 
 

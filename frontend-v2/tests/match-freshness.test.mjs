@@ -28,3 +28,9 @@ test('stale, future, and missing source times never certify fresh model inputs',
   } }), now).status, 'unknown')
   assert.equal(modelInputFreshness(base({ input_provenance: {} }), now).status, 'unknown')
 })
+
+test('a stored goal model has its own provenance and needs no live sources', () => {
+  const model = { model_sha256: 'verified-model', observed_at: '2026-10-01T11:00:00Z' }
+  assert.equal(modelInputFreshness({ source_mode: 'team-strength', input_provenance: { team_strength: model } }, now).status, 'fresh')
+  assert.equal(modelInputFreshness({ source_mode: 'team-strength' }, now).status, 'unknown')
+})

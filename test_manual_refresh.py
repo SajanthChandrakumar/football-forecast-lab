@@ -105,6 +105,24 @@ def test_manual_refresh_cooldown_is_server_side_and_survives_provider_failure():
     assert provider.calls == 2
 
 
+def test_discovery_archives_the_quote_before_display_is_replaced():
+    from src.services.maintenance import _store_fixture_odds
+    from src.services.prediction import select_match_odds_snapshot
+
+    store, provider = cache(), Provider()
+    store.documents.pop(competition_document_id("epl2026", "odds_discovery_state"))
+    status = run_maintenance(store, provider, competition="epl2026", now=NOW)
+    assert status["provider_calls"] == 1
+    kickoff = datetime.fromisoformat(fixture()["commence_time"])
+    fixture_cache = store.documents[competition_document_id("epl2026", "matches_cache")]
+    saved = fixture_cache["data"][0]["paid_prematch_odds"]
+    assert saved["kickoff_at"] == kickoff.isoformat()
+    _store_fixture_odds(store, "epl2026", "pl-next", {"home": 4., "draw": 3., "away": 2.},
+                        {"id": "late"}, kickoff - timedelta(minutes=10))
+    selected = select_match_odds_snapshot(store, "pl-next", "epl2026", kickoff)
+    assert selected["odds"] == saved["odds"]
+
+
 def test_manual_refresh_returns_partial_sources_without_exposing_provider_error_urls():
     store, provider = cache(), Provider(error=RuntimeError('url?apiKey=do-not-expose'))
     route = endpoint(init_router(store, provider, admin_refresh_token='admin-only', now_fn=lambda: NOW))
@@ -115,6 +133,7 @@ def test_manual_refresh_returns_partial_sources_without_exposing_provider_error_
         kwargs['fixture_fetcher'] = lambda **options: [fixture()]
         kwargs['clubelo_ingestor'] = None
         kwargs['standings_fetcher'] = None
+        kwargs['measured_xg_refresher'] = None
         return original(*args, **kwargs)
     from unittest.mock import patch
     with patch.object(router_module, 'run_maintenance', isolated):
@@ -244,7 +263,6 @@ def test_slow_manual_refresh_uses_acquisition_time_and_completion_deadlines(monk
             return clock[0]
     monkeypatch.setattr(module, 'datetime', Clock)
     monkeypatch.setattr(module, '_persist_club_predictions', lambda *args: 0)
-    monkeypatch.setattr(module, 'PredictionService', lambda engine: object())
     deadlines = []
     monkeypatch.setattr(module, '_freeze_due_forecasts', lambda *args: deadlines.append(args[-1]) or 0)
     monkeypatch.setattr(module, 'capture_archive_forecasts', lambda *args, **kwargs: deadlines.append(kwargs['now']) or 0)

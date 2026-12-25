@@ -12,14 +12,23 @@ import math
 import re
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from typing import Any, Mapping
 
 import numpy as np
 import pandas as pd
 from scipy.stats import poisson
 
-from src.competitions import competition_document_id, get_competition
-from src.math_engine import CLUB_DC_POLICY, LEGACY_DC_POLICY, MathEngine
+from src.competitions import competition_document_id, find_competition_document, get_competition
+from src.math_engine import CLUB_DC_POLICY, CLUB_DC_RHO, LEGACY_DC_POLICY, LEGACY_DC_RHO, MathEngine
+from src.services.club_elo_calibration import (
+    UCL_ELO_AVAILABLE_AT, UCL_ELO_PARAMETERS, UCL_ELO_REFIT_AVAILABLE_AT, UCL_ELO_REFIT_PARAMETERS,
+    UCL_ELO_REFIT_VERSION, UCL_ELO_VERSION, UCL_ELO_VERSIONS, preserve_tips,
+)
+from src.services.club_forecast_candidate import (
+    GOALS_MODEL_PATH, UCL_GOALS_MODEL_PATH, UCL_GOALS_MODEL_VERSION, ClubForecastCandidate, ClubGoalsCandidate,
+    reweight, score_outcome,
+)
 from src.services.snapshots import normalize_status, select_t15_snapshot, parse_time
 from src.services.ucl_providers import compose_match_sources
 from src.services.source_freshness import source_status as fresh_source_status
@@ -30,6 +39,43 @@ VALID_LEGS = {"single", "first", "second"}
 SCORE_RE = re.compile(r"^\s*(\d+)\s*:\s*(\d+)\s*$")
 MODEL_VERSION = "prediction-v1"
 CLUB_MODEL_VERSION = "prediction-club-v2"
+CLUB_MARKET_VERSION = "prediction-club-market-v1"
+CLUB_MARKET_ONLY_LEGACY_VERSION = "prediction-club-market-only-v1"
+CLUB_MARKET_ONLY_VERSION = "prediction-club-market-only-v2"
+CLUB_MARKET_GOAL_SHAPE_LEGACY_VERSION = "prediction-epl-market-goals-shape-v1"
+CLUB_MARKET_GOAL_SHAPE_VERSION = "prediction-epl-market-goals-shape-v2"
+CLUB_MARKET_MODEL_VERSIONS = (
+    CLUB_MARKET_ONLY_VERSION,
+    CLUB_MARKET_GOAL_SHAPE_VERSION,
+    CLUB_MARKET_ONLY_LEGACY_VERSION,
+    CLUB_MARKET_GOAL_SHAPE_LEGACY_VERSION,
+)
+CLUB_GOALS_ONLY_LEGACY_VERSION = "prediction-epl-goals-xg-v1"
+CLUB_GOALS_ONLY_VERSION = "prediction-epl-goals-xg-v2"
+CLUB_GOALS_NATIVE_LEGACY_VERSION = "prediction-epl-goals-xg-native-v1"
+CLUB_GOALS_NATIVE_VERSION = "prediction-epl-goals-xg-native-v2"
+CLUB_GOALS_MODEL_VERSIONS = (
+    CLUB_GOALS_ONLY_VERSION,
+    CLUB_GOALS_NATIVE_VERSION,
+    CLUB_GOALS_ONLY_LEGACY_VERSION,
+    CLUB_GOALS_NATIVE_LEGACY_VERSION,
+)
+
+
+@lru_cache(maxsize=2)
+def _application_goals_candidate(competition):
+    path = UCL_GOALS_MODEL_PATH if competition == "ucl2026" else GOALS_MODEL_PATH
+    return ClubGoalsCandidate.load(path, competition=competition)
+
+
+def is_application_club_model(version, competition) -> bool:
+    comp = get_competition(competition).id
+    return version == CLUB_MODEL_VERSION or (
+        comp == "epl2026" and version in (*CLUB_MARKET_MODEL_VERSIONS, *CLUB_GOALS_MODEL_VERSIONS)
+    ) or (
+        comp == "ucl2026"
+        and version in (*UCL_ELO_VERSIONS, CLUB_MARKET_ONLY_VERSION, CLUB_MARKET_ONLY_LEGACY_VERSION, UCL_GOALS_MODEL_VERSION)
+    )
 
 
 def infer_stage(round_name: Any) -> str:
@@ -374,9 +420,48 @@ def _matrix_outcome_probabilities(matrix: pd.DataFrame) -> dict[str, float]:
 class PredictionService:
     """Build model and pool predictions from already-collected inputs."""
 
-    def __init__(self, math_engine, *, model_version: str = MODEL_VERSION):
+    def __init__(self, math_engine, *, model_version: str = MODEL_VERSION,
+                 club_candidate: ClubForecastCandidate | None = None, club_market_first: bool = False,
+                 club_goals_candidate: ClubGoalsCandidate | None = None, club_market_only: bool = False,
+                 club_goals_only: bool = False, calibrate_ucl_elo: bool = False,
+                 club_power_margin: bool | None = None, club_rho: float | None = None):
+        if sum((club_market_first, club_market_only, club_candidate is not None)) > 1:
+            raise ValueError("Select one club forecast experiment")
+        if club_goals_only and club_goals_candidate is None:
+            raise ValueError("The goals-only experiment requires a goal model")
         self.math_engine = math_engine
         self.model_version = model_version
+        self.club_candidate = club_candidate
+        self.club_market_version = (CLUB_MARKET_ONLY_VERSION if club_market_only else
+                                    CLUB_MARKET_VERSION if club_market_first else None)
+        self.club_goals_candidate = club_goals_candidate
+        self.club_goals_fallback = None
+        self.club_goals_only = club_goals_only
+        self.calibrate_ucl_elo = calibrate_ucl_elo
+        self.club_power_margin = club_market_only if club_power_margin is None else bool(club_power_margin)
+        self._explicit_club_rho = club_rho is not None and not (club_market_only or calibrate_ucl_elo)
+        self.club_rho = (
+            CLUB_DC_RHO if (club_rho is None and (club_market_only or calibrate_ucl_elo))
+            else (LEGACY_DC_RHO if club_rho is None else float(club_rho))
+        )
+
+    @classmethod
+    def for_competition(cls, math_engine, competition, cache_collection=None):
+        """Select the application model while keeping the lab's baseline reproducible."""
+        comp = get_competition(competition).id
+        if comp == "epl2026":
+            from src.services.epl_model_refresh import cached_epl_candidate
+            packaged = _application_goals_candidate(comp)
+            updated = cached_epl_candidate(cache_collection)
+            service = cls(math_engine, club_market_only=True, club_goals_candidate=updated or packaged,
+                          club_goals_only=True, club_power_margin=True, club_rho=CLUB_DC_RHO)
+            service.club_goals_fallback = packaged if updated is not None else None
+            return service
+        if comp == "ucl2026":
+            return cls(math_engine, club_market_only=True, calibrate_ucl_elo=True,
+                       club_goals_candidate=_application_goals_candidate(comp), club_goals_only=True,
+                       club_power_margin=True, club_rho=CLUB_DC_RHO)
+        return cls(math_engine)
 
     def model_version_for(self, competition=None) -> str:
         """Resolve the current version per competition without changing legacy callers."""
@@ -388,9 +473,11 @@ class PredictionService:
     def _dc_policy(competition) -> str:
         return CLUB_DC_POLICY if get_competition(competition).is_club_competition else LEGACY_DC_POLICY
 
-    def _regulation_distribution(self, odds, elo, competition):
+    def _regulation_distribution(self, odds, elo, competition, *, use_power_margin: bool = False, use_club_rho: bool = False):
         """Build the shared regulation-time distribution used by prediction and capture."""
-        model = self._probabilities(odds, elo)
+        is_club = get_competition(competition).is_club_competition
+        use_power = bool(use_power_margin and self.club_power_margin and is_club)
+        model = self._probabilities(odds, elo, use_power_margin=use_power)
         if model is None:
             return None
         model_probabilities, details = model
@@ -399,12 +486,13 @@ class PredictionService:
             raw_over, raw_under = 1.0 / odds["over25"], 1.0 / odds["under25"]
             prob_over25 = raw_over / (raw_over + raw_under)
         policy = self._dc_policy(competition)
+        rho = self.club_rho if (is_club and (use_club_rho or self._explicit_club_rho)) else LEGACY_DC_RHO
         xg_home, xg_away = self.math_engine.derive_xg_from_odds(
             model_probabilities["home"], model_probabilities["draw"], model_probabilities["away"],
-            prob_over25, dc_policy=policy,
+            prob_over25, rho=rho, dc_policy=policy,
         )
         base_matrix = self.math_engine.generate_exact_score_matrix(
-            xg_home, xg_away, max_goals=10, dc_policy=policy,
+            xg_home, xg_away, max_goals=10, rho=rho, dc_policy=policy,
         )
         display_probabilities = (
             _matrix_outcome_probabilities(base_matrix)
@@ -418,9 +506,16 @@ class PredictionService:
         comp = get_competition(competition)
         return self._regulation_distribution(_safe_odds(odds), _safe_elo(elo), comp)
 
-    def _probabilities(self, odds: dict[str, float] | None, elo: dict[str, float] | None) -> tuple[dict[str, float], dict[str, Any]] | None:
+    def _probabilities(
+        self,
+        odds: dict[str, float] | None,
+        elo: dict[str, float] | None,
+        *,
+        use_power_margin: bool = False,
+    ) -> tuple[dict[str, float], dict[str, Any]] | None:
         if odds is not None:
-            true_probs = self.math_engine.remove_margin(odds["home"], odds["draw"], odds["away"])
+            remove_fn = self.math_engine.remove_margin_power if use_power_margin else self.math_engine.remove_margin
+            true_probs = remove_fn(odds["home"], odds["draw"], odds["away"])
             if elo is not None:
                 elo_share = self.math_engine.get_elo_probability(elo["home_rating"], elo["away_rating"])
                 win_loss = true_probs["home"] + true_probs["away"]
@@ -483,6 +578,8 @@ class PredictionService:
         remaining_srf_max_points: int = 1,
         observed_at: str | None = None,
         provenance: Mapping[str, Any] | None = None,
+        candidate_form: tuple[float, float, int, int] | None = None,
+        candidate_teams: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         comp = get_competition(competition or (context or {}).get("competition") if isinstance(context, Mapping) else competition)
         ctx = build_match_context(context, competition=comp)
@@ -503,6 +600,28 @@ class PredictionService:
         if comp.is_club_competition:
             odds_status = fresh_source_status(odds_status, odds_observed_at, now=datetime.now(timezone.utc))
             elo_status = fresh_source_status(elo_status, elo_observed_at, now=datetime.now(timezone.utc))
+        score_90_pair = _score_pair(ctx.score_90)
+        eligible = (
+            extra_time_eligible_for_score(ctx, *score_90_pair)
+            if score_90_pair is not None
+            else ctx.extra_time_eligible
+        )
+        market_only = self.club_market_version == CLUB_MARKET_ONLY_VERSION
+        trained_candidate = self.club_candidate is not None and candidate_form is not None and clean_elo is not None
+        usable = False
+        if ((self.club_market_version or trained_candidate) and comp.is_club_competition
+                and ctx.stage == "league" and not eligible and clean_odds is not None):
+            try:
+                decision_at = parse_time(effective_observed_at)
+                kickoff = parse_time(ctx.commence_time)
+                odds_timely = parse_time(odds_observed_at) <= decision_at <= kickoff - timedelta(minutes=15)
+                elo_timely = market_only or clean_elo is None or parse_time(elo_observed_at) <= decision_at
+                usable = odds_timely and elo_timely and (
+                    self.club_market_version is not None or self.club_candidate.training_completed_at <= decision_at)
+            except (TypeError, ValueError):
+                usable = False
+        if usable and market_only:
+            clean_elo = None
         source_errors = {}
         for label, payload in (("odds", odds), ("elo", elo)):
             if isinstance(payload, Mapping) and payload.get("error"):
@@ -574,12 +693,6 @@ class PredictionService:
             "xg": {"home": None, "away": None},
             "max_xp": 0.0,
         }
-        score_90_pair = _score_pair(ctx.score_90)
-        eligible = (
-            extra_time_eligible_for_score(ctx, *score_90_pair)
-            if score_90_pair is not None
-            else ctx.extra_time_eligible
-        )
         context_dict = ctx.as_dict()
         context_dict["extra_time_eligible"] = eligible
         output["context"] = context_dict
@@ -593,14 +706,148 @@ class PredictionService:
             "shootout_winner": ctx.shootout_winner,
             "extra_time_eligible": eligible,
         })
-        distribution = self._regulation_distribution(clean_odds, clean_elo, comp)
+        ucl_elo_eligible = False
+        if (self.calibrate_ucl_elo and comp.id == "ucl2026" and ctx.stage == "league" and not eligible
+                and clean_odds is None and clean_elo is not None and elo_source == "clubelo"):
+            try:
+                ucl_decision_at = parse_time(observed_at) if observed_at else datetime.now(timezone.utc)
+                ucl_deadline = parse_time(ctx.commence_time) - timedelta(minutes=15)
+                ucl_elo_eligible = (UCL_ELO_AVAILABLE_AT <= ucl_decision_at <= ucl_deadline
+                                    and parse_time(elo_observed_at) <= ucl_decision_at)
+            except (TypeError, ValueError):
+                ucl_elo_eligible = False
+        distribution = self._regulation_distribution(
+            clean_odds,
+            clean_elo,
+            comp,
+            use_power_margin=bool(usable and market_only),
+            use_club_rho=bool((usable and market_only) or ucl_elo_eligible),
+        )
+        candidate_outcome = None
+        probabilities = None
+        ordering = ("home", "draw", "away")
+        goals_candidate = self.club_goals_candidate
+        if goals_candidate is not None and self.club_goals_fallback is not None:
+            try:
+                # Market shaping is as-of the selected quote, including timestamps
+                # nested in odds. Quote-free predictions keep their actual decision clock.
+                decision = (parse_time(effective_observed_at) if clean_odds is not None or observed_at
+                            else datetime.now(timezone.utc))
+                if decision < goals_candidate.available_at:
+                    goals_candidate = self.club_goals_fallback
+            except (TypeError, ValueError):
+                goals_candidate = self.club_goals_fallback
         if distribution is None:
-            return output
+            if not (self.club_goals_only and comp.id == goals_candidate.competition and ctx.stage == "league"
+                    and not eligible and candidate_teams):
+                return output
+            try:
+                decision_at = parse_time(observed_at) if observed_at else datetime.now(timezone.utc)
+                deadline = parse_time(ctx.commence_time) - timedelta(minutes=15)
+                timely = goals_candidate.available_at <= decision_at <= deadline
+            except (TypeError, ValueError):
+                timely = False
+            rates = goals_candidate.expected_goals(*candidate_teams) if timely else None
+            if rates is None:
+                return output
+            probabilities = goals_candidate.outcomes(rates)
+            matrix = self.math_engine.generate_exact_score_matrix(*rates, max_goals=10, rho=0.)
+            distribution = dict(zip(ordering, probabilities)), {}, *rates, matrix
+            ucl = comp.id == "ucl2026"
+            source = "past_goals" if ucl else "goals_and_xg"
+            output.update(status="fresh", source_status="fresh", source_mode="team-strength", source=source,
+                          model_version=UCL_GOALS_MODEL_VERSION if ucl else CLUB_GOALS_NATIVE_VERSION,
+                          observed_at=decision_at.isoformat())
+            input_provenance["team_strength"] = {
+                "source": source, "model_sha256": goals_candidate.fingerprint,
+                "observed_at": goals_candidate.available_at.isoformat(),
+            }
         probs, details, xg_home, xg_away, base_matrix = distribution
+        if usable:
+            if self.club_market_version:
+                probabilities = [details['true_probs'][key] for key in ordering]
+                output['model_version'] = self.club_market_version
+                if (market_only and comp.id == "epl2026" and goals_candidate is not None
+                        and goals_candidate.competition == comp.id
+                        and goals_candidate.available_at <= decision_at and not {"over25", "under25"} <= clean_odds.keys()):
+                    teams = candidate_teams or ((context.get("home_team"), context.get("away_team"))
+                                                if isinstance(context, Mapping) else None)
+                    rates = goals_candidate.expected_goals(*teams) if teams else None
+                    if rates is not None:
+                        base_matrix = self.math_engine.generate_exact_score_matrix(*rates, max_goals=10, rho=0.)
+                        output["model_version"] = CLUB_MARKET_GOAL_SHAPE_VERSION
+                        input_provenance["team_strength"] = {
+                            "source": "goals_and_xg", "model_sha256": goals_candidate.fingerprint,
+                            "observed_at": goals_candidate.available_at.isoformat(),
+                        }
+            else:
+                prices = [clean_odds[key] for key in ordering]
+                probabilities = self.club_candidate.probabilities(comp.id, prices, details['elo_share'], candidate_form)
+                output['model_version'] = self.club_candidate.version
+        if (goals_candidate is not None and comp.id == goals_candidate.competition == "epl2026"
+            and ctx.stage == "league" and not eligible
+            and clean_odds is None and clean_elo is not None and elo_source == "clubelo" and candidate_teams):
+            try:
+                decision_at = parse_time(observed_at) if observed_at else datetime.now(timezone.utc)
+                deadline = parse_time(ctx.commence_time) - timedelta(minutes=15)
+                usable = (parse_time(elo_observed_at) <= decision_at <= deadline
+                          and goals_candidate.available_at <= decision_at)
+            except (TypeError, ValueError):
+                usable = False
+            rates = goals_candidate.expected_goals(*candidate_teams) if usable else None
+            team_probs = goals_candidate.outcomes(rates) if rates is not None else None
+            if team_probs is not None:
+                if self.club_goals_only:
+                    base_matrix = self.math_engine.generate_exact_score_matrix(*rates, max_goals=10, rho=0.)
+                    probabilities = team_probs
+                    output["model_version"] = CLUB_GOALS_ONLY_VERSION
+                else:
+                    probabilities = .5 * (np.array([probs[key] for key in ordering]) + team_probs)
+                    output["model_version"] = goals_candidate.version
+                output["observed_at"] = decision_at.isoformat()
+                input_provenance["team_strength"] = {
+                    "source": "goals_and_xg", "model_sha256": goals_candidate.fingerprint,
+                    "observed_at": goals_candidate.available_at.isoformat(),
+                }
+        if (self.calibrate_ucl_elo and comp.id == "ucl2026" and ctx.stage == "league" and not eligible
+                and clean_odds is None and clean_elo is not None and elo_source == "clubelo"):
+            try:
+                decision_at = parse_time(observed_at) if observed_at else datetime.now(timezone.utc)
+                deadline = parse_time(ctx.commence_time) - timedelta(minutes=15)
+                timely = (UCL_ELO_AVAILABLE_AT <= decision_at <= deadline
+                          and parse_time(elo_observed_at) <= decision_at)
+            except (TypeError, ValueError):
+                timely = False
+            if timely:
+                baseline = np.array([probs[key] for key in ordering])
+                if decision_at >= UCL_ELO_REFIT_AVAILABLE_AT:
+                    parameters, version = UCL_ELO_REFIT_PARAMETERS, UCL_ELO_REFIT_VERSION
+                else:
+                    parameters, version = UCL_ELO_PARAMETERS, UCL_ELO_VERSION
+                target = parameters.probabilities(clean_elo["home_rating"], clean_elo["away_rating"])
+                calibrated, share, _ = preserve_tips(self.math_engine, base_matrix, baseline, target)
+                if share > 0:
+                    base_matrix = reweight(base_matrix, calibrated)
+                    probs = dict(zip(ordering, calibrated))
+                if share > 0 or version == UCL_ELO_REFIT_VERSION:
+                    output["model_version"] = version
+                    output["observed_at"] = decision_at.isoformat()
+        if probabilities is not None:
+            base_matrix = reweight(base_matrix, probabilities)
+            probs = dict(zip(ordering, probabilities))
+            candidate_outcome = int(np.argmax(probabilities))
+        if probabilities is not None or output["model_version"] in UCL_ELO_VERSIONS:
+            values = base_matrix.to_numpy()
+            xg_home = float(np.asarray(base_matrix.index, dtype=float) @ values.sum(axis=1))
+            xg_away = float(np.asarray(base_matrix.columns, dtype=float) @ values.sum(axis=0))
         matrix = build_aet_distribution(base_matrix, xg_home, xg_away, ctx)
         is_ko = ctx.stage != "league" or (ctx.competition == "wc2026" and ctx.extra_time_eligible)
         if comp.is_club_competition:
-            xp = self.math_engine.calculate_expected_points_vectorized(matrix, is_ko_phase=is_ko)
+            if candidate_outcome is None:
+                xp = self.math_engine.calculate_expected_points_vectorized(matrix, is_ko_phase=is_ko)
+            else:
+                xp = self.math_engine.calculate_expected_points_vectorized(matrix, is_ko_phase=is_ko, top_n=36)
+                xp = xp[xp['Tipp'].map(score_outcome) == candidate_outcome].head(5)
         else:
             xp = self.math_engine.calculate_expected_points(matrix, is_ko_phase=is_ko)
         model_tip = str(xp.iloc[0]["Tipp"]) if not xp.empty else None
@@ -622,7 +869,7 @@ class PredictionService:
         if comp.is_club_competition:
             output.update({
                 "regulation_matrix": _matrix_dict(base_matrix),
-                "matrix_basis": "after_extra_time" if eligible else "regulation",
+                "matrix_basis": "regulation" if np.allclose(matrix, base_matrix) else "after_extra_time",
                 "probability_basis": "regulation",
             })
         pool = pool_tip_from_field(
@@ -724,18 +971,125 @@ class PredictionService:
             return None
 
 
-def _all_snapshots(cache_collection, event_id: str, competition) -> list[dict]:
+def match_odds_snapshots(cache_collection, match_ids, competition):
+    keys = {str(event_id) for event_id in match_ids if event_id is not None}
+    grouped = {key: [] for key in keys}
+    if cache_collection is None or not keys:
+        return grouped
+    event_ids = sorted(keys) + [int(key) for key in sorted(keys) if key.isascii() and key.isdigit()]
     try:
-        docs = list(cache_collection.find())
+        docs = list(cache_collection.find({"event_id": {"$in": event_ids}}))
     except Exception:
-        docs = []
+        return grouped
     comp_id = get_competition(competition).id
-    return [
-        doc for doc in docs
-        if str(doc.get("event_id")) == str(event_id)
-        and doc.get("competition", comp_id) == comp_id
-        and ("odds_snapshot" in str(doc.get("_id", "")) or doc.get("bucket"))
-    ]
+    for doc in docs:
+        key = str(doc.get("event_id"))
+        if (key in grouped and doc.get("competition", comp_id) == comp_id
+                and ("odds_snapshot" in str(doc.get("_id", "")) or doc.get("bucket"))):
+            grouped[key].append(doc)
+    return grouped
+
+
+def _quote_matches_schedule(quote, kickoff, fixture):
+    provenance = quote.get("provenance") or {}
+    bound = quote.get("kickoff_at") or provenance.get("kickoff_at")
+    changed = (fixture or {}).get("odds_schedule_changed_at")
+    try:
+        if bound is not None and parse_time(bound) != kickoff:
+            return False
+        if changed is not None:
+            return parse_time(quote.get("observed_at") or quote.get("captured_at")) >= parse_time(changed)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def select_match_odds_snapshot(cache, match_id, competition, kickoff, *, fixture=None, snapshots=None):
+    comp = get_competition(competition)
+    if snapshots is None:
+        snapshots = match_odds_snapshots(cache, [match_id], comp).get(str(match_id), [])
+    if not comp.is_club_competition:
+        return select_t15_snapshot(snapshots, kickoff)
+    kickoff = parse_time(kickoff)
+    if fixture is None:
+        document = find_competition_document(cache, competition, "matches_cache") or {}
+        fixture = next((row for row in document.get("data") or []
+                        if str(row.get("id") or row.get("event_id")) == str(match_id)), None)
+    snapshot = select_t15_snapshot(
+        [quote for quote in snapshots if _safe_odds(quote) is not None and _quote_matches_schedule(quote, kickoff, fixture)],
+        kickoff,
+    )
+    if not fixture or fixture.get("completed"):
+        return snapshot
+    kickoff_value = fixture.get("commence_time") or (fixture.get("raw_match") or {}).get("commence_time")
+    try:
+        match_time = parse_time(kickoff_value)
+    except (TypeError, ValueError):
+        return snapshot
+    deadline = kickoff - timedelta(minutes=15)
+    if match_time != kickoff:
+        return snapshot
+    candidates = []
+    for field in ("espn_prematch_odds", "paid_prematch_odds"):
+        preserved = fixture.get(field)
+        if preserved:
+            candidates.append(preserved)
+    provenance = fixture.get("odds_provenance") or {}
+    if provenance.get("source") in {"espn", "odds_api"}:
+        candidates.append({"odds": fixture.get("odds"), "source": provenance["source"], "provenance": provenance,
+                           "status": fixture.get("odds_status"), "observed_at": fixture.get("odds_observed_at")})
+    saved_context = fixture.get("context") or {}
+    if (fixture.get("model_version") in CLUB_MARKET_MODEL_VERSIONS and saved_context.get("competition") == comp.id
+        and saved_context.get("commence_time") == str(kickoff_value)):
+        provenance = (fixture.get("input_provenance") or {}).get("odds") or {}
+        candidates.append({**provenance, "odds": (fixture.get("source_inputs") or {}).get("odds")})
+    eligible = [quote for quote in candidates if quote.get("source") and _safe_odds(quote) is not None
+                and _quote_matches_schedule(quote, kickoff, fixture)
+                and quote.get("status") not in {"failed", "unavailable"}
+                and fresh_source_status("fresh", quote.get("observed_at"), now=deadline) == "fresh"]
+    if snapshot is not None:
+        eligible.insert(0, snapshot)
+    return max(eligible, key=lambda quote: parse_time(quote.get("observed_at") or quote.get("captured_at")),
+               default=None)
+
+
+def application_odds_input(odds, fixture, cache, competition, *, snapshots=None):
+    """Keep display prices separate from the club model's pre-match input."""
+    if not get_competition(competition).is_club_competition or not fixture or fixture.get("completed"):
+        return odds
+    try:
+        kickoff = parse_time(fixture.get("commence_time") or (fixture.get("raw_match") or {}).get("commence_time"))
+    except (TypeError, ValueError):
+        return odds
+    if kickoff.tzinfo is None:
+        return odds
+    if odds is not None and not _quote_matches_schedule(odds, kickoff, fixture):
+        odds = None
+    observed = None
+    if _safe_odds(odds) is not None and odds.get("status") not in {"failed", "unavailable"}:
+        try:
+            observed = parse_time(odds.get("observed_at"))
+        except (TypeError, ValueError):
+            pass
+        if observed is not None and observed.tzinfo is None:
+            observed = None
+    else:
+        odds = None
+    match_id = fixture.get("id") or fixture.get("event_id")
+    snapshot = select_match_odds_snapshot(cache, match_id, competition, kickoff, fixture=fixture,
+                                          snapshots=snapshots) if match_id else None
+    deadline = kickoff - timedelta(minutes=15)
+    if snapshot is not None:
+        snapshot_observed = parse_time(snapshot.get("observed_at") or snapshot.get("captured_at"))
+        if observed is None or observed > deadline or snapshot_observed >= observed:
+            return {**snapshot, "observed_at": snapshot_observed.isoformat()}
+    if observed is not None and observed > deadline:
+        raw = fixture.get("raw_match") or {}
+        context = fixture.get("match_context") or fixture.get("context") or {}
+        stage = fixture.get("stage") or context.get("stage") or infer_stage(raw.get("round") or fixture.get("round"))
+        if stage == "league":
+            return None
+    return odds
 
 
 def freeze_prediction(
@@ -781,7 +1135,20 @@ def freeze_prediction(
         raise ValueError("Prediction freeze is available at T-15")
     if current >= kickoff - timedelta(minutes=5):
         raise ValueError("Prediction freeze must happen before the tip deadline (T-5)")
-    snapshot = select_t15_snapshot(_all_snapshots(cache_collection, match_id, comp), kickoff)
+    fixture = None
+    if comp.id == "ucl2026":
+        document = find_competition_document(cache_collection, comp, "matches_cache") or {}
+        fixture = next((row for row in document.get("data") or []
+                        if str(row.get("id") or row.get("event_id")) == str(match_id)), None)
+        if fixture and not fixture.get("completed"):
+            try:
+                current_schedule = parse_time(fixture.get("commence_time")) == kickoff
+            except (TypeError, ValueError):
+                current_schedule = False
+            if current_schedule:
+                metadata = {**metadata, **{key: fixture[key] for key in ("stage", "leg", "tie_id", "first_leg_score")
+                                           if key in fixture}}
+    snapshot = select_match_odds_snapshot(cache_collection, match_id, comp, kickoff, fixture=fixture)
     if not snapshot:
         raise ValueError("No eligible T-15 snapshot")
     elo = (entry.get("pre_match_snapshot") or {}).get("elo_state")
@@ -856,6 +1223,10 @@ def freeze_prediction(
         "visible_tip": visible_tip or prediction.get("top_tip") or prediction.get("model_tip") or result.get("top_tip"),
         "visible_tip_source": "matches_cache" if visible_tip else ("archive" if prediction.get("top_tip") or prediction.get("model_tip") else "frozen_forecast"),
     }
+    from src.services.forecast_evaluation import capture_engine_pair
+    engine_pair = capture_engine_pair(service, result, snapshot, elo, kickoff, comp)
+    if engine_pair:
+        capture["engine_pair"] = engine_pair
     if prediction.get("top_tip") or prediction.get("model_tip"):
         # A forecast observation must not replace the tip already shown to users.
         freeze_fields = {

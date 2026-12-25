@@ -1246,6 +1246,7 @@ def test_maintenance_preserves_last_valid_ucl_matrix_when_refresh_has_no_inputs(
 def test_failed_odds_refresh_still_persists_cached_ucl_prediction():
     now = datetime(2026, 9, 23, 12, tzinfo=timezone.utc)
     kickoff = now + timedelta(minutes=10)
+    quoted_at = now - timedelta(minutes=10)
     odds = {"home": 2.0, "draw": 3.2, "away": 4.0}
     bookmakers = [{"key": "real-book", "markets": [{"key": "h2h", "outcomes": [
         {"name": "Bayern Munich", "price": 2.0},
@@ -1266,8 +1267,8 @@ def test_failed_odds_refresh_still_persists_cached_ucl_prediction():
             "round": "League Phase",
             "odds": odds,
             "odds_status": "fresh",
-            "odds_observed_at": now.isoformat(),
-            "odds_provenance": {"source": "odds_api", "observed_at": now.isoformat()},
+            "odds_observed_at": quoted_at.isoformat(),
+            "odds_provenance": {"source": "odds_api", "observed_at": quoted_at.isoformat()},
             "bookmakers": bookmakers,
             "raw_match": {"round": "League Phase", "bookmakers": bookmakers},
         }],

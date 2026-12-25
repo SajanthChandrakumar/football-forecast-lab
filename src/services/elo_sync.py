@@ -11,8 +11,7 @@ from src.services.archive import (
     build_archive_id_index, resolve_archive_id,
 )
 from src.services import espn_data
-from src.services.prediction import PredictionService, _all_snapshots
-from src.services.snapshots import select_t15_snapshot
+from src.services.prediction import PredictionService, select_match_odds_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -65,10 +64,7 @@ def _reconstruct_completed_entries(
         is_ko = bool(match_context.get("is_ko_phase", False))
         snapshot = None
         if cache_collection is not None and commence_time:
-            snapshot = select_t15_snapshot(
-                _all_snapshots(cache_collection, mid, competition),
-                commence_time,
-            )
+            snapshot = select_match_odds_snapshot(cache_collection, mid, competition, commence_time)
         if snapshot:
             result = prediction_service.predict(
                 odds=snapshot,

@@ -60,6 +60,7 @@ function outcomeSourceLabel(sourceMode?: string | null, source?: string | null) 
   if (sourceMode === 'odds+elo') return 'Buchmacherquoten + Elo-Modell'
   if (sourceMode === 'odds-only') return 'Buchmacherquoten'
   if (sourceMode === 'elo-only') return 'Elo-Modell'
+  if (sourceMode === 'team-strength') return source === 'past_goals' ? 'Tormodell aus früheren Ergebnissen' : 'Tormodell aus Toren und xG'
   if (source === 'odds_api') return 'The Odds API'
   if (source === 'clubelo') return 'ClubElo'
   if (source === 'api_football') return 'API-Football'

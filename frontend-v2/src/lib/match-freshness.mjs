@@ -2,12 +2,19 @@ const MAX_AGE_MS = 24 * 60 * 60 * 1000
 
 export function modelInputFreshness(match, now = Date.now()) {
   const mode = match?.source_mode
+  const provenance = match?.input_provenance ?? match?.provenance ?? {}
+  if (mode === 'team-strength') {
+    const model = provenance.team_strength
+    const availableAt = Date.parse(model?.observed_at ?? '')
+    return model?.model_sha256 && Number.isFinite(availableAt) && availableAt <= now
+      ? { status: 'fresh', message: '' }
+      : { status: 'unknown', message: 'Der Trainingsstand des Tormodells ist nicht bestätigt.' }
+  }
   const inputs = mode === 'odds+elo' ? ['odds', 'elo']
     : mode === 'odds-only' ? ['odds']
       : mode === 'elo-only' ? ['elo'] : []
   if (!inputs.length) return { status: 'unknown', message: 'Verwendete Datenquellen sind nicht bestätigt.' }
 
-  const provenance = match.input_provenance ?? match.provenance ?? {}
   let stale = false
   for (const input of inputs) {
     const metadata = provenance[input] ?? {}

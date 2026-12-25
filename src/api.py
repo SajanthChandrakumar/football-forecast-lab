@@ -83,7 +83,7 @@ async def lifespan(_app):
     from src.services.forecast_worker import run_forecast_worker, run_result_worker, run_club_maintenance_worker
     from src.services.club_views import run_club_views_worker
     worker = asyncio.create_task(run_forecast_worker(cache_collections, archive_collections, math_engine))
-    result_worker = asyncio.create_task(run_result_worker(cache_collections, archive_collections))
+    result_worker = asyncio.create_task(run_result_worker(cache_collections, archive_collections, math_engine))
     maintenance_worker = asyncio.create_task(run_club_maintenance_worker(
         cache_collections, archive_collections, global_odds_engine, math_engine, team_form_services,
         partial(refresh_match_intelligence, api_football_client=_form_primary),

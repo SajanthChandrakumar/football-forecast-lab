@@ -19,7 +19,7 @@ export interface MatchDataStatus {
 
 const sourceLabels: Record<string, string> = {
   odds_api: 'The Odds API', api_football: 'API-Football', clubelo: 'ClubElo',
-  elo: 'Elo-Daten', espn: 'ESPN', fotmob: 'FotMob',
+  elo: 'Elo-Daten', espn: 'ESPN', fotmob: 'FotMob', goals_and_xg: 'Tore und xG', past_goals: 'Frühere Ergebnisse',
 }
 
 function sourceName(value: unknown): string {
@@ -67,6 +67,16 @@ export function buildMatchDataStatus(match: Match, now = Date.now(), prediction?
     lineup.message = lineupInfo.message
   }
   const rows = ['overview', 'core'].includes(match.detail_level ?? '') ? [odds, elo] : [odds, elo, lineup]
+  if (inputs.source_mode === 'team-strength') {
+    const model = provenance.team_strength as Record<string, unknown> | undefined
+    const training = sourceRow('team_strength', 'Modellstand', Boolean(model), model ?? {}, now)
+    return {
+      status: 'partial', title: 'Prognose aus dem Tormodell',
+      explanation: 'Die Prognose verwendet einen gespeicherten Modellstand. Aktuelle Quoten und ClubElo fehlen.',
+      rows: [{ ...training, status: training.observedAt ? 'fresh' : 'unknown',
+        message: training.observedAt ? 'Gespeicherter Trainingsstand' : 'Trainingsstand nicht bestätigt' }, ...rows],
+    }
+  }
   let status: DataStatus = 'partial'
   let title = 'Aktualität nicht bestätigt'
   let explanation = 'Die Aktualität der gespeicherten Eingaben ist nicht vollständig belegt.'

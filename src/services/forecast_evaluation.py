@@ -19,6 +19,7 @@ OUTCOMES = ("home", "draw", "away")
 PROBABILITY_FLOOR = 1e-15
 SCORE_RE = re.compile(r"^\s*(\d+)\s*:\s*(\d+)\s*$")
 KO_STAGES = {"playoff", "round_of_16", "quarterfinal", "semifinal", "final"}
+ENGINE_PAIR = ("market_only", "previous")
 
 
 def _timestamp(value: Any) -> datetime | None:
@@ -53,6 +54,34 @@ def _valid_vector(value: Any) -> dict[str, float] | None:
     return result
 
 
+def capture_engine_pair(service, forecast, odds, elo, kickoff, competition):
+    """Record current and previous club engines on the same verified inputs."""
+    from src.services.prediction import CLUB_MARKET_MODEL_VERSIONS, PredictionService, _safe_elo
+
+    if not get_competition(competition).is_club_competition or forecast.get("model_version") not in CLUB_MARKET_MODEL_VERSIONS:
+        return None
+    if _safe_elo(elo) is None or elo.get("source") != "clubelo":
+        return None
+    market_time, elo_time = _timestamp(odds.get("observed_at")), _timestamp(elo.get("observed_at"))
+    deadline = kickoff - timedelta(minutes=15)
+    if not market_time or not elo_time or max(market_time, elo_time) > deadline:
+        return None
+    previous = PredictionService(service.math_engine).predict(
+        odds=odds, elo=elo, competition=competition, context=forecast.get("context"),
+        observed_at=market_time.isoformat(),
+    )
+    if not all(_valid_vector(model.get("probabilities")) is not None and _score(model.get("model_tip"))
+               for model in (forecast, previous)):
+        return None
+    return {
+        "quote_observed_at": market_time.isoformat(),
+        "elo_observed_at": elo_time.isoformat(),
+        **{name: {"model_version": result["model_version"], "probabilities": result["probabilities"],
+                  "tip": result["model_tip"]}
+           for name, result in zip(ENGINE_PAIR, (forecast, previous), strict=True)},
+    }
+
+
 def build_evaluation_forecast(
     service,
     odds_snapshot: Mapping[str, Any],
@@ -63,6 +92,7 @@ def build_evaluation_forecast(
     capture_source: str,
     elo_observed_at: Any = None,
     competition=None,
+    context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Build a complete, timestamp-verified forecast record without writing it."""
     kickoff = _timestamp(kickoff_at)
@@ -98,10 +128,22 @@ def build_evaluation_forecast(
     if any(value is None for value in normalized.values()):
         return None
 
-    from src.services.prediction import _safe_odds, _safe_elo
+    from src.services.prediction import CLUB_MARKET_ONLY_VERSION, _safe_odds, _safe_elo
     clean_odds, clean_elo = _safe_odds(odds_snapshot), _safe_elo(elo_state)
     if clean_odds is None or clean_elo is None:
         return None
+    model_version = (service.model_version_for(comp) if callable(getattr(service, "model_version_for", None))
+                     else service.model_version)
+    engine_pair = None
+    if comp.is_club_competition and getattr(service, "club_market_version", None) == CLUB_MARKET_ONLY_VERSION:
+        forecast = service.predict(odds=odds_snapshot, elo=elo_state, competition=comp,
+                                   context={**(context or {}), "commence_time": kickoff.isoformat()},
+                                   observed_at=market_time.isoformat())
+        normalized["model"] = _valid_vector(forecast["probabilities"])
+        if normalized["model"] is None:
+            return None
+        model_version = forecast["model_version"]
+        engine_pair = capture_engine_pair(service, forecast, odds_snapshot, elo_state, kickoff, comp)
     market_provenance = {
         "observed_at": market_time.isoformat(),
         "status": market_status,
@@ -124,13 +166,11 @@ def build_evaluation_forecast(
         "capture_source": capture_source,
         "captured_at": captured.isoformat(),
         "kickoff_at": kickoff.isoformat(),
-        "model_version": str(
-            service.model_version_for(comp) if callable(getattr(service, "model_version_for", None))
-            else service.model_version
-        ),
+        "model_version": str(model_version),
         "probabilities": normalized,
         "inputs": {"odds": clean_odds, "elo": clean_elo},
         "provenance": {"market": market_provenance, "elo": elo_provenance},
+        **({"engine_pair": engine_pair} if engine_pair else {}),
     }
 
 
@@ -179,12 +219,19 @@ def capture_archive_forecasts(cache_collection, archive_collection, service, *, 
     snapshots = list(cache_collection.find({"competition": comp.id, "event_id": {"$in": ids}}))
     captured = 0
     for entry in candidates:
+        kickoff = _timestamp(entry["metadata"]["commence_time"])
         eligible = [snapshot for snapshot in snapshots
                     if str(snapshot.get("event_id")) == str(entry["_id"])
                     and snapshot.get("competition", comp.id) == comp.id
                     and snapshot.get("status", "fresh") in {"fresh", "stale"}
                     and (observed := _timestamp(snapshot.get("observed_at"))) is not None
-                    and observed <= current]
+                    and observed <= current
+                    and (not comp.is_club_competition or observed <= kickoff - timedelta(minutes=15))]
+        if comp.is_club_competition:
+            from src.services.prediction import select_match_odds_snapshot
+            preferred = select_match_odds_snapshot(cache_collection, entry["_id"], comp, kickoff)
+            if preferred and preferred not in eligible and _timestamp(preferred.get("observed_at")) is not None:
+                eligible.append(preferred)
         eligible.sort(key=lambda snapshot: _timestamp(snapshot["observed_at"]), reverse=True)
         pre_match = entry.get("pre_match_snapshot") or {}
         elo = pre_match.get("elo_state") or {}
@@ -193,7 +240,7 @@ def capture_archive_forecasts(cache_collection, archive_collection, service, *, 
                 service, snapshot, elo,
                 kickoff_at=entry["metadata"]["commence_time"], captured_at=current,
                 capture_source="maintenance", elo_observed_at=pre_match.get("timestamp_recorded"),
-                competition=competition,
+                competition=competition, context=entry["metadata"],
             )
             if record is not None:
                 captured += int(persist_evaluation_forecast(
@@ -299,7 +346,143 @@ def evaluation_record(document):
         "model_version": record.get("model_version"),
         "probabilities": {"model": record.get("probabilities"), "market": market.get("probabilities"), "elo": elo.get("probabilities")},
         "provenance": {"market": market, "elo": elo},
+        "engine_pair": record.get("engine_pair"),
     }
+
+
+def _valid_engine_pair(forecast):
+    from src.services.prediction import CLUB_MARKET_MODEL_VERSIONS, CLUB_MODEL_VERSION
+
+    pair = forecast.get("engine_pair")
+    version = forecast.get("model_version")
+    if not isinstance(pair, Mapping) or version not in CLUB_MARKET_MODEL_VERSIONS:
+        return None
+    cutoff = _timestamp(forecast["kickoff_at"]) - timedelta(minutes=15)
+    for name, field in (("market", "quote_observed_at"), ("elo", "elo_observed_at")):
+        observed = _timestamp(pair.get(field))
+        if (observed is None or observed > cutoff
+            or observed != _timestamp(forecast["provenance"][name]["observed_at"])):
+            return None
+    for name, expected_version in zip(ENGINE_PAIR, (version, CLUB_MODEL_VERSION), strict=True):
+        model = pair.get(name)
+        if (not isinstance(model, Mapping) or model.get("model_version") != expected_version
+            or not _score(model.get("tip")) or _valid_vector(model.get("probabilities")) is None):
+            return None
+    if pair["market_only"]["probabilities"] != forecast["probabilities"]["model"]:
+        return None
+    return pair
+
+
+def _ucl_elo_calibration_metrics(documents):
+    from src.services.club_elo_calibration import UCL_ELO_REFIT_VERSION, UCL_ELO_VERSIONS
+
+    methods = ("baseline", "calibrated")
+    by_version = {version: [] for version in UCL_ELO_VERSIONS}
+    refit_pairs = []
+    for document in documents:
+        prediction = document.get("prediction")
+        if not isinstance(prediction, Mapping) or prediction.get("algo_reconstructed") is True:
+            continue
+        record = prediction.get("elo_evaluation_forecast")
+        if not isinstance(record, Mapping) or record.get("model_version") not in by_version:
+            continue
+        metadata = document.get("metadata")
+        if not isinstance(metadata, Mapping) or _is_knockout(metadata):
+            continue
+        kickoff = _timestamp(metadata.get("commence_time"))
+        captured = _timestamp(record.get("captured_at"))
+        observed = _timestamp(record.get("elo_observed_at"))
+        if (kickoff is None or captured is None or observed is None or kickoff != _timestamp(record.get("kickoff_at"))
+                or not observed <= kickoff - timedelta(minutes=15) <= captured < kickoff - timedelta(minutes=5)):
+            continue
+        vectors = {name: _valid_vector(record.get(name)) for name in methods}
+        reason, actual = _result_score(document)
+        if reason or any(value is None for value in vectors.values()):
+            continue
+        home, away = _score(actual)
+        outcome = "home" if home > away else "away" if away > home else "draw"
+        version = record["model_version"]
+        by_version[version].append((outcome, vectors))
+        if version == UCL_ELO_REFIT_VERSION and (previous := _valid_vector(record.get("previous_calibration"))):
+            refit_pairs.append((outcome, {"previous": previous, "refreshed": vectors["calibrated"]}))
+
+    def summarize(rows, names):
+        summary = {"matches": len(rows)}
+        for name in names:
+            brier = sum(sum((vector[name][key] - (key == outcome))**2 for key in OUTCOMES) for outcome, vector in rows)
+            loss = -sum(math.log(max(vector[name][outcome], PROBABILITY_FLOOR)) for outcome, vector in rows)
+            summary[name] = {"brier_score": brier / len(rows) if rows else None,
+                             "log_loss": loss / len(rows) if rows else None}
+        return summary
+
+    return {
+        **summarize([row for rows in by_version.values() for row in rows], methods),
+        "by_model_version": {version: summarize(rows, methods) for version, rows in by_version.items()},
+        "refit_comparison": summarize(refit_pairs, ("previous", "refreshed")),
+    }
+
+
+def _add_engine_pair_metrics(comparison, pair, actual):
+    from src.math_engine import MathEngine
+
+    home, away = _score(actual)
+    outcome = "home" if home > away else "away" if home < away else "draw"
+    for name, values in comparison.items():
+        model = pair[name]
+        predicted_home, predicted_away = _score(model["tip"])
+        tendency = "home" if predicted_home > predicted_away else "away" if predicted_home < predicted_away else "draw"
+        values["correct_tendencies"] += int(tendency == outcome)
+        values["exact_scores"] += int((predicted_home, predicted_away) == (home, away))
+        values["srf_points"] += MathEngine.calculate_actual_points(model["tip"], actual)
+        values["log_loss"] -= math.log(max(model["probabilities"][outcome], PROBABILITY_FLOOR))
+
+
+def _comparison_metrics(models):
+    return {name: dict(correct_tendencies=0, exact_scores=0, srf_points=0, log_loss=0.) for name in models}
+
+
+def _finalize_comparison(matches, comparison):
+    for values in comparison.values():
+        values["log_loss"] = values["log_loss"] / matches if matches else None
+    return {"matches": matches, **comparison}
+
+
+def _epl_goals_fallback_metrics(documents):
+    from src.services.prediction import CLUB_GOALS_ONLY_VERSION, CLUB_MODEL_VERSION, _safe_elo
+
+    versions = {"goals_and_xg": CLUB_GOALS_ONLY_VERSION, "previous_elo": CLUB_MODEL_VERSION}
+    scores = _comparison_metrics(versions)
+    matches = 0
+    for document in documents:
+        prediction = document.get("prediction")
+        if not isinstance(prediction, Mapping) or prediction.get("algo_reconstructed") is True:
+            continue
+        record = prediction.get("goals_fallback_forecast")
+        metadata = document.get("metadata")
+        if (not isinstance(record, Mapping) or not isinstance(metadata, Mapping) or _is_knockout(metadata)
+                or record.get("elo_source") != "clubelo" or _safe_elo(record.get("elo_ratings")) is None):
+            continue
+        kickoff = _timestamp(metadata.get("commence_time"))
+        captured = _timestamp(record.get("captured_at"))
+        observed = _timestamp(record.get("elo_observed_at"))
+        model_at = _timestamp(record.get("goal_model_at"))
+        checksum = record.get("goal_model_sha256")
+        if (not isinstance(checksum, str) or len(checksum) != 64 or any(c not in "0123456789abcdef" for c in checksum)
+                or not all((kickoff, captured, observed, model_at)) or kickoff != _timestamp(record.get("kickoff_at"))):
+            continue
+        if not max(observed, model_at) <= kickoff - timedelta(minutes=15) <= captured < kickoff - timedelta(minutes=5):
+            continue
+        pair = {name: record.get(name) for name in versions}
+        if any(not isinstance(model, Mapping) or model.get("model_version") != versions[name]
+               or not _score(model.get("tip")) or _valid_vector(model.get("probabilities")) is None
+               for name, model in pair.items()):
+            continue
+        reason, actual = _result_score(document)
+        if reason or not actual:
+            continue
+        _add_engine_pair_metrics(scores, pair, actual)
+        matches += 1
+    return _finalize_comparison(matches, scores)
 
 
 def evaluate_archive(documents, *, competition=None) -> dict[str, Any]:
@@ -315,6 +498,8 @@ def evaluate_archive(documents, *, competition=None) -> dict[str, Any]:
     exclusions: dict[str, int] = {}
     captured_count = 0
     sample_count = 0
+    comparison_count = 0
+    comparison = _comparison_metrics(ENGINE_PAIR)
     for document in completed:
         prediction = document.get("prediction") if isinstance(document.get("prediction"), Mapping) else {}
         forecast = evaluation_record(document)
@@ -337,6 +522,10 @@ def evaluate_archive(documents, *, competition=None) -> dict[str, Any]:
             p = vector[outcome]
             scores[method]["brier"].append(sum((vector[key] - (1.0 if key == outcome else 0.0)) ** 2 for key in OUTCOMES))
             scores[method]["log_loss"].append(-math.log(max(p, PROBABILITY_FLOOR)))
+        pair = _valid_engine_pair(forecast) if comp.is_club_competition else None
+        if pair:
+            comparison_count += 1
+            _add_engine_pair_metrics(comparison, pair, actual)
 
     metrics = {
         method: {
@@ -353,6 +542,9 @@ def evaluate_archive(documents, *, competition=None) -> dict[str, Any]:
         "coverage_rate": sample_count / len(completed) if completed else None,
         "exclusions": exclusions,
         "metrics": metrics,
+        **({"engine_comparison": _finalize_comparison(comparison_count, comparison)} if comp.is_club_competition else {}),
+        **({"goals_fallback_comparison": _epl_goals_fallback_metrics(completed)} if comp.id == "epl2026" else {}),
+        **({"elo_calibration": _ucl_elo_calibration_metrics(completed)} if comp.id == "ucl2026" else {}),
         "metric_definitions": {
             "brier_range": [0, 2],
             "brier_score": "Mean per-game sum of the three squared class errors; range 0-2.",

@@ -29,7 +29,25 @@ def cached_prediction(service, competition, **inputs):
             observed = source.get("observed_at") or (source.get("provenance") or {}).get("observed_at")
             source["status"] = source_status(source.get("status", "fresh"), observed)
     version = service.model_version_for(comp) if hasattr(service, "model_version_for") else service.model_version
-    key = (id(service.math_engine), comp.id, version, json.dumps(inputs, sort_keys=True, default=str, separators=(",", ":")))
+    candidate = getattr(service, "club_candidate", None)
+    fingerprint = candidate.fingerprint if candidate is not None else None
+    goals = getattr(service, "club_goals_candidate", None)
+    elo_calibration = getattr(service, "calibrate_ucl_elo", False)
+    needs_decision_clock = elo_calibration or (goals is not None and inputs.get("candidate_teams"))
+    if needs_decision_clock and not inputs.get("observed_at"):
+        from src.services.prediction import _safe_odds
+        # Eligibility changes at T-15 even if these values stay the same.
+        if _safe_odds(inputs.get("odds")) is None:
+            return service.predict(competition=comp, **inputs)
+    goals_fingerprint = goals.fingerprint if goals is not None else None
+    fallback = getattr(service, "club_goals_fallback", None)
+    key = (id(service.math_engine), comp.id, version, fingerprint, goals_fingerprint,
+           fallback.fingerprint if fallback is not None else None,
+           getattr(service, "club_goals_only", False),
+           getattr(service, "club_market_version", None), elo_calibration,
+           getattr(service, "club_power_margin", False),
+           getattr(service, "club_rho", None),
+           json.dumps(inputs, sort_keys=True, default=str, separators=(",", ":")))
     # ponytail: serialize a cold calculation to avoid duplicate CPU work; shard only if measured contention warrants it.
     with _lock:
         previous = _cache.get(key)

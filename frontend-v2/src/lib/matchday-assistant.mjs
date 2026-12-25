@@ -27,6 +27,7 @@ export function buildAssistantRows(matches, archive, drafts, savedOverrides, now
       'odds+elo': 'Buchmacher + Elo',
       'elo-only': 'Elo',
       'odds-only': 'Quote',
+      'team-strength': match.source === 'past_goals' ? 'Frühere Ergebnisse' : 'Tore und xG',
     })[match.source_mode] ?? (unavailable ? 'Keine Prognose verfügbar' : 'Quelle unbekannt')
     const value = Object.hasOwn(drafts, match.id) ? drafts[match.id] : savedTip || suggestion
     const kickoff = Date.parse(match.raw_match?.commence_time ?? '')

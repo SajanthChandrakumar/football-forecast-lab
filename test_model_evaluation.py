@@ -383,6 +383,50 @@ def test_due_freeze_runs_once_from_cached_snapshot_and_preserves_user_tip():
     assert frozen["prediction"]["evaluation_baselines"]["elo"]["source"] == "clubelo"
 
 
+@pytest.mark.parametrize('rating_time,expected', [('11:40', 1), ('11:46', 0)])
+@pytest.mark.parametrize("match_day,version", [
+    ("2026-12-08", "prediction-ucl-elo-calibrated-v1"),
+    ("2026-12-09", "prediction-ucl-elo-calibrated-v2"),
+])
+def test_due_ucl_elo_calibration_uses_only_ratings_known_at_cutoff(rating_time, expected, match_day, version):
+    from src.math_engine import MathEngine
+    from src.services.forecast_evaluation import evaluate_archive
+    from src.services.prediction import PredictionService
+
+    kickoff = f'{match_day}T12:00:00+00:00'
+    cache = _auto_capture_fixtures(kickoff=kickoff, snapshot=False)
+    cache.documents['ucl2026:clubelo_ratings']['observed_at'] = f'{match_day}T{rating_time}:00+00:00'
+    entry = dict(_id='game-auto', metadata=dict(commence_time=kickoff, stage='league'),
+                 post_match_result=dict(status='pending'), prediction=dict(top_tip='3:2', user_tip='1:1'))
+    archive = MemoryCollection([entry])
+    service = PredictionService.for_competition(MathEngine.__new__(MathEngine), 'ucl2026')
+    now = datetime.fromisoformat(f'{match_day}T11:50:00+00:00')
+    def capture():
+        return freeze_due_comparisons(service, cache, archive, 'ucl2026', now, require_complete_capture=True)
+
+    assert capture() == expected
+    assert capture() == 0
+    saved = archive.find_one({'_id': 'game-auto'})
+    assert saved['prediction']['top_tip'] == '3:2'
+    assert saved['prediction']['user_tip'] == '1:1'
+    saved['post_match_result'] = dict(status='completed', actual_score='2:0')
+    evaluation = evaluate_archive([saved], competition='ucl2026')
+    assert evaluation['common_sample_count'] == 0
+    assert evaluation['elo_calibration']['matches'] == expected
+    if expected:
+        record = saved['prediction']['elo_evaluation_forecast']
+        assert record['model_version'] == version
+        assert evaluation['elo_calibration']['by_model_version'][version]['matches'] == 1
+        if version.endswith('-v2'):
+            paired = evaluation['elo_calibration']['refit_comparison']
+            assert paired['matches'] == 1
+            assert paired['refreshed']['log_loss'] != paired['previous']['log_loss']
+        assert evaluation['elo_calibration']['calibrated']['log_loss'] != evaluation['elo_calibration']['baseline']['log_loss']
+
+        saved['metadata']['commence_time'] = '2026-12-10T12:00:00+00:00'
+        assert evaluate_archive([saved], competition='ucl2026')['elo_calibration']['matches'] == 0
+
+
 def test_due_freeze_initializes_missing_archive_and_skips_past_or_unquoted_fixtures():
     cache = _auto_capture_fixtures()
     archive = MemoryCollection()
@@ -431,3 +475,49 @@ def test_due_freeze_does_not_substitute_current_elo_for_a_missing_cached_team():
 
     assert freeze_due_comparisons(service, cache, archive, "ucl2026", now) == 1
     assert "elo" not in archive.find_one({"_id": "game-auto"})["prediction"]["evaluation_baselines"]
+
+
+@pytest.mark.parametrize("rating_time,has_quote,expected", [("11:40", False, 1), ("11:46", False, 0), ("11:40", True, 0)])
+def test_epl_goals_fallback_captures_equal_inputs_and_preserves_saved_tip(rating_time, has_quote, expected):
+    from src.math_engine import MathEngine
+    from src.services.forecast_evaluation import evaluate_archive
+    from src.services.prediction import CLUB_GOALS_ONLY_VERSION, PredictionService
+
+    kickoff = "2026-12-12T12:00:00+00:00"
+    now = datetime.fromisoformat("2026-12-12T11:50:00+00:00")
+    observed = f"2026-12-12T{rating_time}:00+00:00"
+    fixture = dict(id="game-auto", home_team="Arsenal", away_team="Chelsea", stage="league", commence_time=kickoff)
+    docs = [{"_id": "epl2026:matches_cache", "data": [fixture]},
+            {"_id": "epl2026:clubelo_ratings", "source": "clubelo", "observed_at": observed, "status": "fresh",
+             "rows": [{"team": "Arsenal", "elo_rating": 1930.}, {"team": "Chelsea", "elo_rating": 1770.}]}]
+    if has_quote:
+        fixture["odds"] = {"home": 1.7, "draw": 4.0, "away": 4.8}
+    cache = MemoryCollection(docs)
+    entry = dict(_id="game-auto", metadata=dict(commence_time=kickoff, stage="league"),
+                 post_match_result=dict(status="pending"), prediction=dict(top_tip="3:2", user_tip="1:1"))
+    archive = MemoryCollection([entry])
+    service = PredictionService.for_competition(MathEngine.__new__(MathEngine), "epl2026")
+
+    def capture():
+        return freeze_due_comparisons(service, cache, archive, "epl2026", now, require_complete_capture=True)
+
+    assert capture() == expected
+    assert capture() == 0
+    saved = archive.find_one({"_id": "game-auto"})
+    assert saved["prediction"]["top_tip"] == "3:2"
+    assert saved["prediction"]["user_tip"] == "1:1"
+    if expected:
+        pair = saved["prediction"]["goals_fallback_forecast"]
+        assert pair["elo_observed_at"] == observed
+        assert pair["goals_and_xg"]["model_version"] == CLUB_GOALS_ONLY_VERSION
+        assert pair["goal_model_sha256"] == service.club_goals_candidate.fingerprint
+        saved["post_match_result"] = dict(status="completed", actual_score=pair["goals_and_xg"]["tip"])
+    else:
+        saved["post_match_result"] = dict(status="completed", actual_score="2:0")
+    results = evaluate_archive([saved], competition="epl2026")
+    assert results["common_sample_count"] == 0
+    assert results["goals_fallback_comparison"]["matches"] == expected
+    if expected:
+        assert results["goals_fallback_comparison"]["goals_and_xg"]["srf_points"] == 10
+        saved["metadata"]["commence_time"] = "2026-12-13T12:00:00+00:00"
+        assert evaluate_archive([saved], competition="epl2026")["goals_fallback_comparison"]["matches"] == 0

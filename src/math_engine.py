@@ -17,6 +17,8 @@ HOST_ELO_BONUS = 80
 DEFAULT_ELO = 1500.0
 LEGACY_DC_POLICY = "legacy"
 CLUB_DC_POLICY = "clubs"
+LEGACY_DC_RHO = -0.15
+CLUB_DC_RHO = 0.0
 
 
 class MathEngine:
@@ -58,6 +60,30 @@ class MathEngine:
             "draw": true_prob_draw,
             "away": true_prob_away
         }
+
+    @staticmethod
+    def remove_margin_power(odds_home: float, odds_draw: float, odds_away: float) -> dict[str, float]:
+        """
+        Calculates true 1X2 probabilities using the Power margin-removal method
+        (Clarke, Kovalchik & Ingram 2017): solves sum((1/o_i)^k) = 1 to correct
+        favorite-longshot bias. Falls back to multiplicative normalization if
+        odds are degenerate or have non-positive overround.
+        """
+        implied = np.array([1.0 / odds_home, 1.0 / odds_draw, 1.0 / odds_away], dtype=float)
+        overround = float(implied.sum())
+        if not np.isfinite(implied).all() or (implied <= 0.0).any() or overround <= 1.0 + 1e-12:
+            return MathEngine.remove_margin(odds_home, odds_draw, odds_away)
+        try:
+            k = optimize.brentq(lambda exp: float(np.sum(implied ** exp) - 1.0), 1.0, 10.0, xtol=1e-12)
+            probs = implied ** k
+            probs /= float(probs.sum())
+            return {
+                "home": float(probs[0]),
+                "draw": float(probs[1]),
+                "away": float(probs[2]),
+            }
+        except (ValueError, RuntimeError):
+            return MathEngine.remove_margin(odds_home, odds_draw, odds_away)
 
     def get_elo_probability(self, rating_a: float, rating_b: float, is_a_host: bool = False, is_b_host: bool = False) -> float:
         """Berechnet die reine Elo-Siegwahrscheinlichkeit für Team A inkl. möglichem Heimvorteil."""
@@ -236,6 +262,7 @@ class MathEngine:
         prob_away: float,
         prob_over25: float = None,
         *,
+        rho: float = LEGACY_DC_RHO,
         dc_policy: str = LEGACY_DC_POLICY,
     ) -> tuple[float, float]:
         """
@@ -255,15 +282,15 @@ class MathEngine:
 
             prob_matrix = np.outer(poisson_home, poisson_away)
 
-            rho = -0.15
-            prob_matrix[0, 0] *= 1 - (l_home * l_away * rho)
-            if dc_policy == CLUB_DC_POLICY:
-                prob_matrix[1, 0] *= 1 + (l_away * rho)
-                prob_matrix[0, 1] *= 1 + (l_home * rho)
-            else:
-                prob_matrix[1, 0] *= 1 + (l_home * rho)
-                prob_matrix[0, 1] *= 1 + (l_away * rho)
-            prob_matrix[1, 1] *= 1 - rho
+            if rho != 0.0:
+                prob_matrix[0, 0] *= 1 - (l_home * l_away * rho)
+                if dc_policy == CLUB_DC_POLICY:
+                    prob_matrix[1, 0] *= 1 + (l_away * rho)
+                    prob_matrix[0, 1] *= 1 + (l_home * rho)
+                else:
+                    prob_matrix[1, 0] *= 1 + (l_home * rho)
+                    prob_matrix[0, 1] *= 1 + (l_away * rho)
+                prob_matrix[1, 1] *= 1 - rho
 
             prob_matrix = prob_matrix / np.sum(prob_matrix)
 

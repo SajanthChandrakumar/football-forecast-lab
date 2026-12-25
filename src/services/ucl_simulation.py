@@ -8,7 +8,7 @@ match.  WC simulation remains in :mod:`src.services.monte_carlo`.
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from math import isfinite
 from numbers import Real
 import time
@@ -18,12 +18,15 @@ import numpy as np
 import pandas as pd
 
 from src.services.prediction import (
-    CLUB_MODEL_VERSION,
+    CLUB_MARKET_ONLY_LEGACY_VERSION,
+    CLUB_MARKET_ONLY_VERSION,
     PredictionService,
     build_match_context,
     extra_time_eligible_for_score,
+    is_application_club_model,
 )
 from src.constants import TEAM_MAPPING
+from src.services.snapshots import parse_time
 
 
 DEFAULT_UCL_RUNS = 5000
@@ -655,25 +658,39 @@ def _fixture_prediction(fixture: Mapping[str, Any]) -> tuple[Any, Mapping[str, A
     model_version = fixture.get("model_version", prediction.get("model_version"))
     context = fixture.get("context") or fixture.get("match_context") or prediction.get("context") or {}
     provenance = fixture.get("input_provenance") or fixture.get("provenance") or prediction.get("input_provenance") or prediction.get("provenance") or {}
-    elo = provenance.get("elo") if isinstance(provenance, Mapping) else None
+    mode = fixture.get("source_mode", prediction.get("source_mode"))
+    market_only_versions = {CLUB_MARKET_ONLY_VERSION, CLUB_MARKET_ONLY_LEGACY_VERSION}
+    uses_market_only = model_version in market_only_versions and mode == "odds-only"
+    source = provenance.get("odds" if uses_market_only else "elo") if isinstance(provenance, Mapping) else None
     if (
-        model_version != CLUB_MODEL_VERSION
+        not is_application_club_model(model_version, "ucl2026")
         or not isinstance(context, Mapping)
         or context.get("competition") != "ucl2026"
-        or fixture.get("source_mode", prediction.get("source_mode")) in (None, "unavailable")
-        or not isinstance(elo, Mapping)
-        or elo.get("source") != "clubelo"
-        or elo.get("status") not in {"fresh", "stale"}
-        or not elo.get("observed_at")
+        or mode in (None, "unavailable")
+        or not isinstance(source, Mapping)
+        or source.get("status") not in {"fresh", "stale"}
+        or not source.get("observed_at")
     ):
         return None, {}
-    for source in (fixture, prediction):
-        if not isinstance(source, Mapping):
+    if uses_market_only:
+        try:
+            kickoff = parse_time(context["commence_time"])
+            observed = parse_time(source["observed_at"])
+        except (KeyError, TypeError, ValueError):
+            return None, {}
+        if (source.get("source") not in {"odds_api", "espn"} or context.get("stage") != "league"
+                or not _same_timestamp(fixture.get("commence_time"), context["commence_time"])
+                or observed.tzinfo is None or observed > kickoff - timedelta(minutes=15)):
+            return None, {}
+    elif source.get("source") != "clubelo" or model_version in market_only_versions:
+        return None, {}
+    for container in (fixture, prediction):
+        if not isinstance(container, Mapping):
             continue
         for key in ("matrix", "score_matrix"):
-            if source.get(key) is not None and _normalised_matrix_dict(source[key]) is not None:
-                return source[key], elo
-    return None, elo
+            if container.get(key) is not None and _normalised_matrix_dict(container[key]) is not None:
+                return container[key], source
+    return None, source
 
 
 def _matrix_lookup(fixture: Mapping[str, Any], matrices: Any, home: str, away: str) -> tuple[list[tuple[int, int]], np.ndarray]:
@@ -707,7 +724,8 @@ def _fixture_matrix(fixture: Mapping[str, Any], rating_observed_at=None) -> Any:
     value, provenance = _fixture_prediction(fixture)
     if value is None:
         return None
-    if rating_observed_at is not None and not _same_timestamp(provenance.get("observed_at"), rating_observed_at):
+    if (provenance.get("source") == "clubelo" and rating_observed_at is not None
+            and not _same_timestamp(provenance.get("observed_at"), rating_observed_at)):
         return None
     return value
 

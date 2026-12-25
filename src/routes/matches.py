@@ -22,7 +22,9 @@ from src.services.archive import (
     build_archive_id_index, resolve_archive_id, _canon_team,
 )
 from src.services import espn_data
-from src.services.prediction import PredictionService, infer_stage
+from src.services.prediction import (
+    PredictionService, application_odds_input, infer_stage, is_application_club_model, match_odds_snapshots,
+)
 from src.services.ucl_simulation import _normalised_matrix_dict
 from src.services.match_intelligence import attach_cached_match_intelligence, cached_match_intelligence
 from src.services.input_validation import bounded_match_id
@@ -319,7 +321,7 @@ def _present_cached_matches(
             match["is_ko_phase"] = _is_ko_round(round_name)
             if _is_completed_match(match):
                 continue
-            if _has_complete_ucl_prediction(match) and match.get("model_version") == "prediction-club-v2":
+            if has_complete_club_prediction(match) and is_application_club_model(match.get("model_version"), comp):
                 match.pop("calculation_status", None)
                 continue
             # Cold/legacy caches are prepared by maintenance. A public list
@@ -428,23 +430,22 @@ def _is_completed_match(match):
     )
 
 
-def _has_complete_ucl_prediction(match):
-    return isinstance(match, dict) and has_complete_club_prediction(match)
-
-
 def _enrich_edge(matches, math_engine, odds_engine, competition=None, pool_context_collection=None):
     comp = get_competition(competition)
-    prediction_service = PredictionService(math_engine)
+    prediction_service = PredictionService.for_competition(math_engine, comp, cache_collection=pool_context_collection)
     elo_document = (
         find_competition_document(pool_context_collection, comp, "elo_ratings")
         if comp.is_club_competition and pool_context_collection is not None
         else None
     )
     pool_documents = None
+    odds_snapshots = {}
     if comp.is_club_competition and pool_context_collection is not None:
-        ids = [competition_document_id(comp, f"pool_context:{match.get('id')}")
-               for match in matches if isinstance(match, dict) and not _is_completed_match(match)]
+        open_ids = [match.get("id") or match.get("event_id") for match in matches
+                    if isinstance(match, dict) and not _is_completed_match(match)]
+        ids = [competition_document_id(comp, f"pool_context:{match_id}") for match_id in open_ids if match_id]
         pool_documents = {document["_id"]: document for document in pool_context_collection.find({"_id": {"$in": ids}})} if ids else {}
+        odds_snapshots = match_odds_snapshots(pool_context_collection, open_ids, comp)
     for m in matches:
         raw_match = m.get("raw_match") or {}
         round_name = raw_match.get("round", m.get("round", "")) if isinstance(raw_match, dict) else m.get("round", "")
@@ -455,7 +456,8 @@ def _enrich_edge(matches, math_engine, odds_engine, competition=None, pool_conte
             m["elo_home_share"] = None
             m["market_home_share"] = None
         # Always recompute — round-keyword logic may have changed since caching.
-        m["is_ko_phase"] = _is_ko_round(round_name)
+        m["is_ko_phase"] = _is_ko_round(round_name) or (comp.id == "ucl2026" and
+                                                      infer_stage(m.get("stage") or round_name) != "league")
 
         home_norm = TEAM_MAPPING.get(m.get("home_team"), m.get("home_team"))
         away_norm = TEAM_MAPPING.get(m.get("away_team"), m.get("away_team"))
@@ -475,7 +477,13 @@ def _enrich_edge(matches, math_engine, odds_engine, competition=None, pool_conte
             context.setdefault("stage", m.get("stage") or infer_stage(round_name))
             context.setdefault("leg", m.get("leg", "single"))
             context.setdefault("first_leg_score", m.get("first_leg_score"))
-            context.setdefault("commence_time", m.get("commence_time") or raw_match.get("commence_time"))
+            if comp.id == "ucl2026":
+                context.update({key: m[key] for key in ("stage", "leg", "tie_id", "first_leg_score") if key in m})
+            fixture_kickoff = m.get("commence_time") or raw_match.get("commence_time")
+            if comp.is_club_competition and fixture_kickoff:
+                context["commence_time"] = fixture_kickoff
+            else:
+                context.setdefault("commence_time", fixture_kickoff)
             if comp.id == "wc2026":
                 context.setdefault("is_ko", m.get("is_ko_phase", False))
             pool_document = {}
@@ -485,13 +493,16 @@ def _enrich_edge(matches, math_engine, odds_engine, competition=None, pool_conte
                 pool_document = find_competition_document(
                     pool_context_collection, comp, f"pool_context:{m.get('id')}"
                 ) or {}
+            odds_provenance = m.get("odds_provenance") or {}
             odds_input = ({
                 "odds": odds,
                 "status": m.get("odds_status") or ("fresh" if m.get("odds_observed_at") else "stale"),
-                "source": "odds_api",
+                "source": odds_provenance.get("source") or "odds_api",
                 "observed_at": m.get("odds_observed_at"),
-                "provenance": m.get("odds_provenance") or {},
+                "provenance": odds_provenance,
             } if odds else None)
+            odds_input = application_odds_input(odds_input, m, pool_context_collection, comp,
+                                               snapshots=odds_snapshots.get(str(m.get("id") or m.get("event_id")), []))
             if comp.is_club_competition:
                 for source in (odds_input, elo_state):
                     if isinstance(source, dict):
@@ -504,7 +515,9 @@ def _enrich_edge(matches, math_engine, odds_engine, competition=None, pool_conte
                 user_points=pool_document.get("user_points", 0),
                 leader_points=pool_document.get("leader_points", 0),
                 remaining_srf_max_points=pool_document.get("remaining_srf_max_points", 1),
-                observed_at=m.get("odds_observed_at") if odds else None,
+                observed_at=odds_input.get("observed_at") if odds_input else None,
+                **({"candidate_teams": (m.get("home_team"), m.get("away_team"))}
+                   if getattr(prediction_service, "club_goals_candidate", None) is not None else {}),
             )
             m.update({
                 "model_tip": prediction.get("model_tip"),
@@ -525,7 +538,8 @@ def _enrich_edge(matches, math_engine, odds_engine, competition=None, pool_conte
                 "matrix": prediction.get("matrix", m.get("matrix", {})),
                 **({"regulation_matrix": prediction.get("regulation_matrix"),
                     "matrix_basis": prediction.get("matrix_basis"),
-                    "probability_basis": prediction.get("probability_basis")} if comp.is_club_competition else {}),
+                    "probability_basis": prediction.get("probability_basis"),
+                    "source_inputs": prediction.get("source_inputs")} if comp.is_club_competition else {}),
                 "max_xp": float(prediction.get("max_xp") or 0.0),
                 "context": prediction.get("context") or context,
                 "match_context": prediction.get("context") or context,

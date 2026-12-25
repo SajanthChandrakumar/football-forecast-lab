@@ -9,6 +9,7 @@ from src.routes.model_evaluation import init_router
 from src.services.forecast_evaluation import (
     evaluation_record,
     build_evaluation_forecast,
+    capture_archive_forecasts,
     evaluate_archive,
     persist_evaluation_forecast,
 )
@@ -171,6 +172,142 @@ def test_ucl_capture_uses_same_versioned_model_vector_as_display_prediction():
 
     assert record["model_version"] == "prediction-club-v2"
     assert record["probabilities"]["model"] == pytest.approx(displayed)
+
+
+def test_ucl_application_uses_timely_market_and_scores_the_paired_forecasts():
+    from src.math_engine import MathEngine
+    from src.services.prediction import CLUB_MARKET_ONLY_VERSION, CLUB_MODEL_VERSION
+
+    service = PredictionService.for_competition(MathEngine.__new__(MathEngine), "ucl2026")
+    observed = (CAPTURED - timedelta(minutes=1)).isoformat()
+    snapshot = dict(odds=dict(home=2.1, draw=3.4, away=3.7), source="odds_api", observed_at=observed)
+    elo = dict(home_rating=1500., away_rating=1850., source="clubelo", observed_at=observed)
+    context = dict(stage="league", commence_time=KICKOFF.isoformat())
+    direct = service.predict(odds=snapshot, elo=None, competition="ucl2026", context=context)
+    with_elo = service.predict(odds=snapshot, elo=elo, competition="ucl2026", context=context)
+
+    assert with_elo["model_version"] == CLUB_MARKET_ONLY_VERSION
+    assert with_elo["probabilities"] == direct["probabilities"]
+    assert with_elo["model_tip"] == direct["model_tip"]
+    assert service.predict(odds=snapshot, elo=elo, competition="ucl2026",
+                           context=dict(context, stage="final"))["model_version"] == CLUB_MODEL_VERSION
+    record = build_evaluation_forecast(service, snapshot, elo, kickoff_at=KICKOFF, captured_at=CAPTURED,
+                                       capture_source="freeze", competition="ucl2026", context=context)
+    assert record["probabilities"]["model"] == pytest.approx(direct["probabilities"])
+    assert record["engine_pair"]["previous"]["model_version"] == CLUB_MODEL_VERSION
+    result = evaluate_archive([archive_entry("ucl", evaluation_forecast=record)], competition="ucl2026")
+    assert result["engine_comparison"]["matches"] == 1
+
+
+def test_epl_capture_uses_the_application_model_for_the_same_prematch_quote():
+    from src.math_engine import MathEngine
+    from src.services.prediction import CLUB_MARKET_ONLY_VERSION
+
+    service = PredictionService(MathEngine.__new__(MathEngine), club_market_only=True)
+    observed = (CAPTURED - timedelta(minutes=2)).isoformat()
+    snapshot = {"status": "fresh", "source": "espn", "observed_at": observed,
+                "odds": {"home": 2.1, "draw": 3.4, "away": 3.7}}
+    elo = {"home_rating": 1500, "away_rating": 1800, "source": "clubelo", "observed_at": observed}
+    context = {"stage": "league", "commence_time": KICKOFF.isoformat()}
+    expected = service.predict(odds=snapshot, elo=elo, competition="epl2026", context=context)
+    record = build_evaluation_forecast(
+        service, snapshot, elo, kickoff_at=KICKOFF, captured_at=CAPTURED,
+        capture_source="maintenance", competition="epl2026", context=context,
+    )
+    assert record["model_version"] == CLUB_MARKET_ONLY_VERSION
+    assert record["probabilities"]["model"] == pytest.approx(expected["probabilities"])
+    assert record["provenance"]["market"]["source"] == "espn"
+    previous = PredictionService(service.math_engine).predict(
+        odds=snapshot, elo=elo, competition="epl2026", context=context,
+    )
+    assert record["engine_pair"]["previous"]["probabilities"] == pytest.approx(previous["probabilities"])
+    assert record["engine_pair"]["previous"]["tip"] == previous["model_tip"]
+    assert record["engine_pair"]["market_only"]["tip"] == expected["model_tip"]
+
+    actual = expected["model_tip"]
+    documents = [archive_entry("paired", evaluation_forecast=record, actual_score=actual),
+                 archive_entry("without_pair", evaluation_forecast=forecast(), actual_score=actual)]
+    evaluation = evaluate_archive(documents, competition="epl2026")
+    engine_comparison = evaluation["engine_comparison"]
+    assert engine_comparison["matches"] == 1
+    assert engine_comparison["market_only"]["exact_scores"] == 1
+    assert engine_comparison["market_only"]["srf_points"] == service.math_engine.calculate_actual_points(actual, actual)
+
+    late_capture = CAPTURED + timedelta(minutes=2)
+    late_elo = {**elo, "observed_at": (CAPTURED + timedelta(minutes=1)).isoformat()}
+    late = build_evaluation_forecast(
+        service, snapshot, late_elo, kickoff_at=KICKOFF, captured_at=late_capture,
+        capture_source="maintenance", competition="epl2026", context=context,
+    )
+    assert late is not None
+    assert "engine_pair" not in late
+
+
+def test_epl_capture_preserves_the_version_of_the_market_and_team_score_model():
+    from src.math_engine import MathEngine
+    from src.services.prediction import CLUB_MARKET_GOAL_SHAPE_VERSION
+
+    engine = MathEngine.__new__(MathEngine)
+    service = PredictionService.for_competition(engine, "epl2026")
+    kickoff = datetime(2026, 12, 12, 18, 0, tzinfo=timezone.utc)
+    observed = (kickoff - timedelta(minutes=17)).isoformat()
+    context = dict(stage="league", home_team="Manchester City", away_team="Chelsea", commence_time=kickoff.isoformat())
+    odds = dict(source="espn", observed_at=observed, odds=dict(home=1.8, draw=3.95, away=4.1))
+    elo = dict(source="clubelo", observed_at=observed, home_rating=1900., away_rating=1780.)
+    record = build_evaluation_forecast(service, odds, elo, kickoff_at=kickoff,
+                                       captured_at=kickoff - timedelta(minutes=15),
+                                       capture_source="freeze", competition="epl2026", context=context)
+
+    assert record["model_version"] == CLUB_MARKET_GOAL_SHAPE_VERSION
+    assert record["engine_pair"]["market_only"]["model_version"] == CLUB_MARKET_GOAL_SHAPE_VERSION
+    entry = archive_entry("shaped", evaluation_forecast=record, actual_score="2:1")
+    entry["metadata"]["commence_time"] = kickoff.isoformat()
+    assert evaluate_archive([entry], competition="epl2026")["engine_comparison"]["matches"] == 1
+
+
+def test_epl_freeze_can_use_the_espn_quote_stored_with_the_fixture():
+    from copy import deepcopy
+    from src.math_engine import MathEngine
+    from src.services.prediction import CLUB_MARKET_ONLY_VERSION, freeze_prediction
+    from test_task3_prediction import MemoryCollection
+
+    observed = (KICKOFF - timedelta(minutes=20)).isoformat()
+    cached = {"_id": "epl2026:matches_cache", "data": [{
+        "id": "game-espn", "commence_time": KICKOFF.isoformat(), "odds_status": "fresh",
+        "odds_provenance": {"source": "espn"}, "odds_observed_at": observed,
+        "odds": {"home": 2.2, "draw": 3.7, "away": 3.5},
+    }]}
+    entry = {"_id": "game-espn", "metadata": {"commence_time": KICKOFF.isoformat(), "stage": "league"},
+             "prediction": {"user_tip": "2:0"}, "post_match_result": {"status": "pending"},
+             "pre_match_snapshot": {"elo_state": {"home_rating": 1630., "away_rating": 1900.,
+                                                   "observed_at": observed, "source": "clubelo"}}}
+    cache, archive = MemoryCollection([cached]), MemoryCollection([deepcopy(entry)])
+    service = PredictionService.for_competition(MathEngine.__new__(MathEngine), "epl2026")
+
+    result = freeze_prediction(cache, archive, service, "game-espn", competition="epl2026", now=CAPTURED)
+    prediction = result["prediction"]
+    assert prediction["model_version"] == CLUB_MARKET_ONLY_VERSION
+    assert prediction["user_tip"] == "2:0"
+    assert prediction["evaluation_forecast"]["observed_at"] == observed
+    assert prediction["evaluation_forecast"]["input_provenance"]["odds"]["source"] == "espn"
+    assert prediction["evaluation_forecast"]["engine_pair"]["previous"]["model_version"] == "prediction-club-v2"
+
+    older = {
+        "_id": "epl2026:odds_snapshot:game-espn:t1h", "event_id": "game-espn",
+        "competition": "epl2026", "source": "odds_api", "bucket": "t1h",
+        "observed_at": (KICKOFF - timedelta(hours=1)).isoformat(), "status": "fresh",
+        "odds": {"home": 1.8, "draw": 3.7, "away": 4.2},
+    }
+    cache, archive = MemoryCollection([cached, older]), MemoryCollection([deepcopy(entry)])
+    assert capture_archive_forecasts(cache, archive, service, competition="epl2026", now=CAPTURED) == 1
+    captured = archive.find_one({"_id": "game-espn"})["prediction"]["evaluation_forecast"]
+    assert captured["provenance"]["market"]["source"] == "espn"
+    assert captured["inputs"]["odds"] == cached["data"][0]["odds"]
+
+    cached["data"][0]["odds_observed_at"] = (KICKOFF - timedelta(minutes=14)).isoformat()
+    with pytest.raises(ValueError, match="T-15 snapshot"):
+        freeze_prediction(MemoryCollection([cached]), MemoryCollection([entry]), service, "game-espn",
+                          competition="epl2026", now=CAPTURED)
 
 
 def test_capture_accepts_t15_and_rejects_t5_or_unknown_input_timestamps():

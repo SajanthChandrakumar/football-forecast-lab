@@ -15,7 +15,7 @@ export interface MatchHint {
   confidence: MatchHintConfidence
   confidenceLabel: 'Hoch' | 'Mittel' | 'Niedrig' | 'Nicht verfügbar'
   source: MatchHintSource
-  sourceLabel: 'Buchmacherquote' | 'Elo-Modellquote · nicht wettbar' | 'Modellprognose · Buchmacherquoten + Elo' | 'Modellprognose · Buchmacherquoten' | 'Modellprognose · Elo' | 'Modellprognose · Quelle nicht belegt' | 'Nicht verfügbar'
+  sourceLabel: 'Buchmacherquote' | 'Elo-Modellquote · nicht wettbar' | 'Modellprognose · Buchmacherquoten + Elo' | 'Modellprognose · Buchmacherquoten' | 'Modellprognose · Elo' | 'Modellprognose · Tormodell' | 'Modellprognose · Quelle nicht belegt' | 'Nicht verfügbar'
   probabilities: Probabilities | null
   observedAt: string | null
   reasons: string[]
@@ -90,7 +90,9 @@ function selectedModelProbabilities(match: Match): ReturnType<typeof selectedPro
       ? 'Modellprognose · Buchmacherquoten'
       : match.source_mode === 'elo-only'
         ? 'Modellprognose · Elo'
-        : 'Modellprognose · Quelle nicht belegt'
+        : match.source_mode === 'team-strength'
+          ? 'Modellprognose · Tormodell'
+          : 'Modellprognose · Quelle nicht belegt'
   const probabilities = normalized(match.probabilities)
   if (!probabilities) return null
   return {

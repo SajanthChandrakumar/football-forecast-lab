@@ -80,7 +80,7 @@ def _canonical_club(name: str) -> str:
     return CLUBELO_ALIASES.get(clean, clean)
 
 
-def parse_clubelo_html(html: str) -> list[dict]:
+def _parse_primary_clubelo_html(html: str) -> list[dict]:
     """Parse the ranking table into ``team``/``elo`` rows."""
     parser = _RankingParser()
     parser.feed(html or "")
@@ -128,6 +128,32 @@ def parse_clubelo_html(html: str) -> list[dict]:
         if live_rows:
             return live_rows
     return []
+
+
+def parse_clubelo_html(html: str) -> list[dict]:
+    """Keep precise ranking values and include clubs in the country tables."""
+    rows = _parse_primary_clubelo_html(html)
+    seen = _rating_teams(rows)
+    for raw in re.findall(r"<tr\b[^>]*>(.*?)</tr>", html or "", re.IGNORECASE | re.DOTALL):
+        cells = re.findall(r"<td\b[^>]*>(.*?)</td>", raw, re.IGNORECASE | re.DOTALL)
+        if len(cells) != 2:
+            continue
+        names = re.findall(r'''<span\b[^>]*class=["']Ast["'][^>]*>(.*?)</span>''', cells[0], re.DOTALL)
+        if len(names) != 1:
+            continue
+        team = _canonical_club(unescape(re.sub(r"<[^>]+>", "", names[0])).strip())
+        value = unescape(re.sub(r"<[^>]+>", "", cells[1])).strip().replace(",", "")
+        key = TEAM_MAPPING.get(team, team)
+        if not team or key in seen or not re.fullmatch(r"\d+(?:\.\d+)?", value):
+            continue
+        elo = float(value)
+        if elo <= 0:
+            continue
+        rank = re.search(r"<small\b[^>]*>\s*(\d+)\s*</small>", cells[0], re.IGNORECASE)
+        rows.append({"rank": int(rank[1]) if rank else None, "team": team, "team_name": team,
+                     "elo": elo, "elo_rating": elo})
+        seen.add(key)
+    return rows
 
 
 def _is_number(value: str) -> bool:

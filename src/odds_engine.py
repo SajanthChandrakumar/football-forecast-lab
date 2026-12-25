@@ -12,6 +12,11 @@ except ImportError:
 
 load_dotenv()
 
+
+class OddsProviderTemporaryError(RuntimeError):
+    """A sanitized provider failure that can be retried."""
+
+
 class OddsApiEngine:
     BASE_URL = os.getenv("ODDS_API_BASE_URL", "https://api.the-odds-api.com/v4/sports")
     SPORT = "soccer_fifa_world_cup"
@@ -34,11 +39,15 @@ class OddsApiEngine:
         quota_store.reserve_request("odds", cost)
         try:
             response = requests.get(url, params=params, timeout=10)
+        except (requests.Timeout, requests.ConnectionError):
+            raise OddsProviderTemporaryError("Odds provider request failed") from None
         except requests.RequestException:
             # The request URL contains the key. Do not persist it in a public
             # maintenance error or server log via requests' exception message.
             raise RuntimeError("Odds provider request failed") from None
         self._update_quota(response.headers)
+        if 500 <= response.status_code < 600:
+            raise OddsProviderTemporaryError(f"Odds provider HTTP {response.status_code}")
         if response.status_code >= 400:
             raise RuntimeError(f"Odds provider HTTP {response.status_code}")
         return response.json()

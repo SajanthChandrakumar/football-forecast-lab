@@ -27,6 +27,7 @@ from src.competitions import (
 )
 from src.constants import _is_ko_round
 from src.services.archive import build_archive_id_index, _canon_team
+from src.services.prediction import is_application_club_model
 from src.services.ucl_simulation import _normalised_matrix_dict
 from src.services.snapshots import parse_time
 
@@ -350,7 +351,7 @@ def _prediction_ready_row(source: Mapping, comp) -> dict:
     match["is_ko_phase"] = _is_ko_round(round_name)
     if _is_completed(match):
         return match
-    if has_complete_club_prediction(match) and match.get("model_version") == "prediction-club-v2":
+    if has_complete_club_prediction(match) and is_application_club_model(match.get("model_version"), comp):
         match.pop("calculation_status", None)
         return match
     for key in ("model_tip", "top_tip", "pool_tip", "probabilities", "base_probabilities",

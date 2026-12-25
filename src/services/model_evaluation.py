@@ -9,10 +9,12 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import numpy as np
+
 from src.competitions import collection_for, find_competition_document, get_competition
 from src.constants import TEAM_MAPPING
 from src.services.club_views import club_view_input_write
-from src.services.snapshots import parse_time, select_t15_snapshot
+from src.services.snapshots import parse_time
 
 
 OUTCOMES = ("home", "draw", "away")
@@ -301,6 +303,84 @@ def _safe_elo_values(value: Mapping[str, Any]) -> tuple[float, float] | None:
     return home, away
 
 
+def _capture_quote_free_comparison(service, cache, archive, comp, entry, fixture, elo, current, kickoff):
+    from src.services.club_elo_calibration import (
+        UCL_ELO_PARAMETERS, UCL_ELO_REFIT_VERSION, UCL_ELO_VERSIONS, preserve_tips,
+    )
+    from src.services.prediction import CLUB_GOALS_ONLY_VERSION, CLUB_MODEL_VERSION, PredictionService, _safe_odds
+
+    if not entry:
+        return False
+    prediction = entry.get("prediction") or {}
+    metadata = entry.get("metadata") or {}
+    prematch = entry.get("pre_match_snapshot") or {}
+    status = entry.get("post_match_result") or {}
+    existing_evaluation = prediction.get("evaluation_forecast") or {}
+    field = "elo_evaluation_forecast" if comp.id == "ucl2026" else "goals_fallback_forecast"
+    if (field in prediction or prediction.get("algo_reconstructed") is True
+            or status.get("status") == "completed" or status.get("actual_score")
+            or _time(metadata.get("commence_time")) != kickoff
+            or any(_safe_odds(value) is not None for value in (
+                fixture.get("odds"), prematch.get("odds"), (prediction.get("source_inputs") or {}).get("odds"),
+                (existing_evaluation.get("inputs") or {}).get("odds")))):
+        return False
+    cutoff = kickoff - timedelta(minutes=15)
+    eligible = []
+    for state in (elo, prematch.get("elo_state")):
+        if (isinstance(state, Mapping) and state.get("source") == "clubelo"
+                and state.get("status") not in {"failed", "unavailable"}
+                and _safe_elo_values(state) is not None
+                and (observed := _time(state.get("observed_at"))) is not None and observed <= cutoff):
+            eligible.append((observed, state))
+    if not eligible:
+        return False
+    observed, state = max(eligible, key=lambda item: item[0])
+    inputs = dict(odds=None, elo=state, competition=comp, context={**fixture, **metadata},
+                  observed_at=cutoff.isoformat())
+    common = dict(captured_at=current.isoformat(), kickoff_at=kickoff.isoformat(), elo_observed_at=observed.isoformat())
+    if comp.id == "ucl2026":
+        result = service.predict(**inputs)
+        version = result.get("model_version")
+        if version not in UCL_ELO_VERSIONS:
+            return False
+        baseline, _, _, _, matrix = service.regulation_distribution(None, state, comp)
+        record = dict(common, model_version=version, baseline=baseline,
+                      calibrated=result["probabilities"], tip=result["model_tip"])
+        if version == UCL_ELO_REFIT_VERSION:
+            home, away = _safe_elo_values(state)
+            target = UCL_ELO_PARAMETERS.probabilities(home, away)
+            previous, _, _ = preserve_tips(
+                service.math_engine, matrix, np.array([baseline[key] for key in OUTCOMES]), target,
+            )
+            record["previous_calibration"] = dict(zip(OUTCOMES, previous.tolist(), strict=True))
+    else:
+        teams = tuple(fixture.get(side) for side in ("home_team", "away_team"))
+        result = service.predict(**inputs, candidate_teams=teams)
+        if result.get("model_version") != CLUB_GOALS_ONLY_VERSION:
+            return False
+        baseline = PredictionService(service.math_engine).predict(**inputs)
+        if baseline.get("model_version") != CLUB_MODEL_VERSION or not baseline.get("model_tip"):
+            return False
+
+        def forecast_side(forecast):
+            return {"model_version": forecast["model_version"], "tip": forecast["model_tip"],
+                    "probabilities": forecast["probabilities"]}
+
+        goal_model = result["input_provenance"]["team_strength"]
+        elo_inputs = {key: float(state[key]) for key in ("home_rating", "away_rating")}
+        record = dict(common, goal_model_sha256=goal_model["model_sha256"], goal_model_at=goal_model["observed_at"],
+                      elo_source=state["source"], elo_ratings=elo_inputs,
+                      goals_and_xg=forecast_side(result), previous_elo=forecast_side(baseline))
+    path = f"prediction.{field}"
+    with _club_view_write(cache, comp):
+        update = archive.update_one(
+            {"_id": entry["_id"], path: {"$exists": False},
+             "metadata.commence_time": metadata["commence_time"], "post_match_result.status": {"$ne": "completed"}},
+            {"$set": {path: record}}, upsert=False,
+        )
+    return bool(getattr(update, "matched_count", 0))
+
+
 def freeze_due_comparisons(service, cache_collection, archive_collection, competition=None, now=None, *, require_complete_capture=False) -> int:
     """Freeze eligible cached fixtures once between T-15 and the T-5 tip deadline.
 
@@ -349,7 +429,7 @@ def freeze_due_comparisons(service, cache_collection, archive_collection, compet
 
     try:
         from src.services.archive import invalidate_archive_mem_cache
-        from src.services.prediction import _all_snapshots, _safe_odds, freeze_prediction
+        from src.services.prediction import _safe_odds, freeze_prediction, select_match_odds_snapshot
         from src.services.archive import build_archive_id_index, resolve_archive_id
 
         # Avoid creating a second archive fixture when provider IDs differ.
@@ -385,8 +465,16 @@ def freeze_due_comparisons(service, cache_collection, archive_collection, compet
             if aliased_id and str(aliased_id) != match_id:
                 continue
 
-            snapshot = select_t15_snapshot(_all_snapshots(cache_collection, match_id, comp), kickoff)
+            snapshot = select_match_odds_snapshot(cache_collection, match_id, comp, kickoff, fixture=fixture)
             if not snapshot or _safe_odds(snapshot) is None:
+                if ((comp.id == "ucl2026" and getattr(service, "calibrate_ucl_elo", False))
+                        or (comp.id == "epl2026" and getattr(service, "club_goals_only", False))):
+                    elo = _trusted_elo_snapshot(service, service.math_engine, fixture, ratings, current, kickoff, comp)
+                    entry = archive_collection.find_one({"_id": match_id})
+                    if _capture_quote_free_comparison(service, cache_collection, archive_collection, comp,
+                                                      entry, fixture, elo, current, kickoff):
+                        frozen_count += 1
+                        wrote_archive = True
                 continue
 
             elo_state = _trusted_elo_snapshot(service, service.math_engine, fixture, ratings, current, kickoff, comp)
@@ -398,6 +486,7 @@ def freeze_due_comparisons(service, cache_collection, archive_collection, compet
                 record = build_evaluation_forecast(
                     service, snapshot, candidate_elo, kickoff_at=kickoff, captured_at=current,
                     capture_source="freeze", elo_observed_at=prematch.get("timestamp_recorded"), competition=comp,
+                    context=fixture,
                 )
                 from src.services.prediction import _evaluation_baseline, _capture_elo_baseline
                 if (record is None

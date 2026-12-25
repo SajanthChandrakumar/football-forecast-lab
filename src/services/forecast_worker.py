@@ -73,7 +73,10 @@ async def run_forecast_worker(cache_collections, archive_collections, math_engin
             if not get_competition(competition).is_club_competition:
                 continue
             try:
-                await asyncio.to_thread(capture_competition, cache, archive_collections[competition], PredictionService(math_engine), competition)
+                await asyncio.to_thread(
+                    capture_competition, cache, archive_collections[competition],
+                    PredictionService.for_competition(math_engine, competition, cache_collection=cache), competition,
+                )
             except Exception as exc:
                 # Do not log provider URLs or connection credentials.
                 logger.warning('Forecast capture failed for %s (%s)', competition, type(exc).__name__)
@@ -87,7 +90,7 @@ async def run_forecast_worker(cache_collections, archive_collections, math_engin
         await asyncio.sleep(60)
 
 
-async def run_result_worker(cache_collections, archive_collections):
+async def run_result_worker(cache_collections, archive_collections, math_engine):
     """Refresh free ESPN results independently of time-sensitive forecast capture."""
     from src.competitions import get_competition
     from src.services.maintenance import run_maintenance
@@ -100,7 +103,8 @@ async def run_result_worker(cache_collections, archive_collections):
                 await asyncio.to_thread(
                     run_maintenance, cache_collections, None,
                     archive_collections=archive_collections, competition=competition,
-                    results_only=True, fixture_fetcher=get_scoreboard,
+                    results_only=True, capture_espn_quotes=True, fixture_fetcher=get_scoreboard,
+                    math_engine=math_engine,
                 )
             except Exception as exc:
                 logger.warning('Result sync failed for %s (%s)', competition, type(exc).__name__)
@@ -113,6 +117,7 @@ async def run_club_maintenance_worker(cache_collections, archive_collections, od
     from src.services.maintenance import run_tracked_maintenance
     from src.services import espn_data
     from src.services.ucl_providers import ingest_clubelo
+    from src.services.epl_measured_xg import refresh_epl_measured_xg
     while True:
         for competition in cache_collections:
             if not get_competition(competition).is_club_competition:
@@ -124,6 +129,7 @@ async def run_club_maintenance_worker(cache_collections, archive_collections, od
                     fixture_fetcher=espn_data.get_scoreboard, clubelo_ingestor=ingest_clubelo,
                     math_engine=math_engine, team_form_service=team_form_services.get(competition),
                     match_intelligence_refresher=intelligence_refresher,
+                    measured_xg_refresher=refresh_epl_measured_xg if competition == "epl2026" else None,
                     standings_fetcher=espn_data.get_standings_groups if competition == "epl2026" else None,
                 )
             except Exception as exc:

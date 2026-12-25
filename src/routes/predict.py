@@ -7,7 +7,7 @@ from src.services.input_validation import bounded_match_id
 from src.constants import TOTALS_CACHE_TTL
 from src.competitions import collection_for, find_competition_document, require_competition
 from src.services.odds_helpers import extract_odds, fetch_or_cache_totals
-from src.services.prediction import PredictionService, freeze_prediction
+from src.services.prediction import PredictionService, application_odds_input, freeze_prediction
 from src.services.prediction_cache import cached_prediction
 
 logger = logging.getLogger(__name__)
@@ -50,13 +50,13 @@ def effective_is_ko(competition, payload: dict, match_data: dict) -> bool:
 
 def init_router(math_engine, odds_engine, cache_collection, limiter, archive_collection=None):
     router = APIRouter(prefix="/api")
-    prediction_service = PredictionService(math_engine)
 
     @router.post("/predict")
     @limiter.limit("20/minute")
     def predict_match(request: Request, payload: dict, competition: str | None = None):
         comp = require_competition(competition or payload.get("competition"))
         cache_store = collection_for(cache_collection, comp)
+        prediction_service = PredictionService.for_competition(math_engine, comp, cache_collection=cache_store)
         math_engine.reload_elo_data()
         match_data = payload.get("match")
 
@@ -90,6 +90,7 @@ def init_router(math_engine, odds_engine, cache_collection, limiter, archive_col
                 if _is_completed_match(cached_match):
                     archive_store = collection_for(archive_collection, comp) if archive_collection is not None else None
                     return _archived_club_prediction(archive_store, event_id)
+            odds_provenance = cached_match.get("odds_provenance") or match_data.get("odds_provenance") or {}
             try:
                 odds = extract_odds(match_data)
             except ValueError:
@@ -98,6 +99,8 @@ def init_router(math_engine, odds_engine, cache_collection, limiter, archive_col
                 odds = None
                 if cached_match.get("odds", {}).get("home"):
                     odds = cached_match["odds"]
+            if comp.is_club_competition and cached_match.get("odds"):
+                odds = cached_match["odds"]
 
             elo_state = None
             try:
@@ -121,7 +124,14 @@ def init_router(math_engine, odds_engine, cache_collection, limiter, archive_col
                 )
                 if key in payload
             })
-            context.setdefault("commence_time", match_data.get("commence_time") or (match_data.get("raw_match") or {}).get("commence_time"))
+            if comp.id == "ucl2026":
+                context.update({key: cached_match[key] for key in ("stage", "leg", "tie_id", "first_leg_score")
+                                if key in cached_match})
+            cached_kickoff = cached_match.get("commence_time") or (cached_match.get("raw_match") or {}).get("commence_time")
+            if comp.is_club_competition and cached_kickoff:
+                context["commence_time"] = cached_kickoff
+            else:
+                context.setdefault("commence_time", match_data.get("commence_time") or (match_data.get("raw_match") or {}).get("commence_time"))
             if comp.id == "wc2026":
                 context.setdefault("is_ko", is_ko)
             pool_context = find_competition_document(cache_store, comp, f"pool_context:{event_id}") or {}
@@ -132,10 +142,13 @@ def init_router(math_engine, odds_engine, cache_collection, limiter, archive_col
             odds_input = ({
                 "odds": odds,
                 "status": cached_match.get("odds_status") or match_data.get("odds_status") or ("fresh" if odds_observed_at else "stale"),
-                "source": "odds_api",
+                "source": odds_provenance.get("source") or "odds_api",
                 "observed_at": odds_observed_at,
-                "provenance": cached_match.get("odds_provenance") or match_data.get("odds_provenance") or {},
+                "provenance": odds_provenance,
             } if odds else None)
+            odds_input = application_odds_input(odds_input, cached_match, cache_store, comp)
+            if comp.is_club_competition or odds_input is not None:
+                odds_observed_at = (odds_input or {}).get("observed_at")
             result = cached_prediction(prediction_service, comp,
                 odds=odds_input,
                 elo=elo_state,
@@ -145,6 +158,8 @@ def init_router(math_engine, odds_engine, cache_collection, limiter, archive_col
                 leader_points=payload.get("leader_points", pool_context.get("leader_points", 0)),
                 remaining_srf_max_points=payload.get("remaining_srf_max_points", pool_context.get("remaining_srf_max_points", 1)),
                 observed_at=odds_observed_at,
+                **({"candidate_teams": (match_data.get("home_team"), match_data.get("away_team"))}
+                   if getattr(prediction_service, "club_goals_candidate", None) is not None else {}),
             )
             if odds and not odds_observed_at:
                 result["observed_at"] = None
@@ -178,7 +193,7 @@ def init_router(math_engine, odds_engine, cache_collection, limiter, archive_col
             return freeze_prediction(
                 cache_store,
                 freeze_archive,
-                prediction_service,
+                PredictionService.for_competition(math_engine, comp, cache_collection=cache_store),
                 str(match_id),
                 competition=comp,
                 field_counts=payload.get("tip_counts") or payload.get("field_tip_counts"),

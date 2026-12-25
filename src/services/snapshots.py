@@ -31,14 +31,14 @@ def parse_time(value) -> datetime:
     return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
 
 
-def due_buckets(kickoff_at, now=None, claimed=()) -> list[str]:
+def due_buckets(kickoff_at, now=None, claimed=(), *, t15_lead_minutes=0) -> list[str]:
     kickoff = parse_time(kickoff_at)
     current = parse_time(now or datetime.now(timezone.utc))
     claimed = set(claimed)
     return [
         label for label, minutes in BUCKET_OFFSETS.items()
         if label not in claimed
-        and current >= kickoff - timedelta(minutes=minutes)
+        and current >= kickoff - timedelta(minutes=minutes + (t15_lead_minutes if label == "t15m" else 0))
         and current < kickoff
     ]
 
@@ -54,6 +54,7 @@ def append_odds_snapshot(
     source: str = "odds_api",
     status: str = "fresh",
     error: str | None = None,
+    kickoff_at=None,
 ) -> dict:
     if bucket not in SNAPSHOT_BUCKETS:
         raise ValueError(f"Unknown odds bucket: {bucket}")
@@ -70,6 +71,8 @@ def append_odds_snapshot(
         "status": status,
         "odds": odds or {},
     }
+    if kickoff_at is not None:
+        document["kickoff_at"] = parse_time(kickoff_at).isoformat()
     if error:
         document["error"] = error
     # insert_one is intentionally used instead of update/upsert: snapshots are
@@ -92,6 +95,7 @@ def mark_bucket(
     observed_at=None,
     error: str | None = None,
     source: str = "odds_api",
+    retry_at=None,
 ) -> None:
     comp = get_competition(competition)
     status = normalize_status(status)
@@ -100,6 +104,7 @@ def mark_bucket(
         "source": source,
         **({"observed_at": parse_time(observed_at).isoformat()} if observed_at else {}),
         **({"error": error} if error else {}),
+        **({"retry_at": parse_time(retry_at).isoformat()} if retry_at else {}),
     }}}
     cache_collection.update_one(
         {"_id": competition_document_id(comp, "odds_bucket_state")},
