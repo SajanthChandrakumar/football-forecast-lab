@@ -35,9 +35,9 @@
   align-items: center;
   gap: 6px 8px;
   min-width: 0;
-  padding: 12px;
+  padding: 12px 14px;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 3px;
   background: var(--surface-2);
 }
 
@@ -58,7 +58,9 @@
 }
 
 .match-detail .detail-xg-value {
-  font-size: 22px;
+  font-family: var(--font-mono);
+  font-size: 21px;
+  font-weight: 700;
   line-height: 1;
   font-variant-numeric: tabular-nums;
   color: var(--text-1);
@@ -132,7 +134,7 @@
   min-width: 0;
   padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 3px;
   background: var(--surface-2);
 }
 

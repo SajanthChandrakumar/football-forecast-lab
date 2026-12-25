@@ -35,7 +35,7 @@ export function NavIcon({ name, className = 'h-[18px] w-[18px]' }: { name: strin
   return <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className={className}><path d={ICON_PATHS[name] ?? ICON_PATHS.more} /></svg>
 }
 export function Brand() {
-  return <span className="brand"><span className="brand-mark"><svg aria-hidden="true" viewBox="0 0 24 24" className="h-6 w-6" fill="currentColor"><path d="M5 4h15v4H9v3h8v4H9v6H5z" /><path d="M13 18h7v3h-7z" /></svg></span><span className="brand-name">Forecast Lab<span>Football intelligence</span></span></span>
+  return <span className="brand"><span className="brand-mark"><svg aria-hidden="true" viewBox="0 0 24 24" className="h-5 w-5" fill="currentColor"><rect x="4" y="4" width="16" height="3.2" /><rect x="4" y="10.2" width="11" height="3.2" /><rect x="4" y="4" width="3.5" height="16" /><rect x="15.5" y="15.5" width="4.5" height="4.5" className="brand-mark-accent" /></svg></span><span className="brand-name">Forecast Lab<span>WM · UCL · PL</span></span></span>
 }
 export function CompetitionSelect() {
   const { competition, setCompetition, competitions } = useAppState()

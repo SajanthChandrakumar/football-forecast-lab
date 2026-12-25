@@ -101,7 +101,7 @@ export function AppShell() {
         <nav aria-label="Hauptnavigation" className="shell-navigation mx-auto hidden max-w-6xl lg:flex">
           {PRIMARY_NAV.map(({ to, label }) => <NavLink key={to} to={to} end={to === '/'} className="shell-nav-link">{label}</NavLink>)}
           <button type="button" aria-haspopup="dialog" aria-expanded={panel === 'analyses'} aria-controls="shell-menu" data-active={isAnalysis} onClick={event => openPanel('analyses', event.currentTarget)} className="shell-nav-link">Analysen <span aria-hidden="true">⌄</span></button>
-          <span className="shell-edition">Fußball. Daten. Dein Tipp.</span>
+          <span className="shell-edition">Saison 2026/27 · MEZ</span>
         </nav>
       </header>
       <main id="main-content" tabIndex={-1} className="min-w-0 px-5 pb-28 pt-5 sm:px-8 lg:px-10 lg:pb-10 lg:pt-7"><div className="mx-auto max-w-6xl"><Outlet /></div></main>

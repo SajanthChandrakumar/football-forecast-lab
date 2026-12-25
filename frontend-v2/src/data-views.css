@@ -1,7 +1,7 @@
 /* Shared hierarchy for analysis pages; competition identity comes from the active accent tokens. */
 .page-title { text-wrap: balance; }
 .page-description { max-width: 58ch; text-wrap: pretty; }
-.view-tab[aria-selected='true'] { background: var(--accent-soft); }
+.view-tab[aria-selected='true'] { background: transparent; }
 .view-tabs-wrap { row-gap: 4px; }
 .view-tabs-wrap .view-tab { min-width: 0; }
 

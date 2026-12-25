@@ -107,7 +107,7 @@ interface TooltipProps {
 function EloTooltip({ active, label, payload, matchInfo }: TooltipProps) {
   if (!active || !payload?.length) return null
   return (
-    <div className="glass !rounded-xl px-3 py-2 text-xs shadow-xl">
+    <div className="glass px-3 py-2 text-xs">
       <div className="mb-1 font-bold text-fg-2">{label}</div>
       {payload.map((entry) => {
         const team = entry.dataKey
